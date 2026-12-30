@@ -16,6 +16,7 @@ Channels over UDP (default port 27777):
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import signal
 import socket
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -84,26 +86,45 @@ class LookReassembler:
     def __init__(self) -> None:
         self.version: int = 0
         self.total: int = 0
+        self.compressed: bool = False
         self.chunks: Dict[int, str] = {}
         self.completed_version: int = 0
         self.completed_text: str = ""
 
-    def add_chunk(self, version: int, idx: int, total: int, data: str) -> Optional[str]:
+    def add_chunk(self, version: int, idx: int, total: int, data: str, compressed: bool = False) -> Optional[str]:
         if version <= 0 or total <= 0 or idx < 0 or idx >= total:
             return None
         if version > self.version:
             self.version = version
             self.total = total
+            self.compressed = compressed
             self.chunks = {}
         if version != self.version:
             return None
         self.chunks[idx] = data
         if len(self.chunks) == self.total and self.completed_version != version:
             assembled = "".join(self.chunks[i] for i in range(self.total))
+            if self.compressed:
+                try:
+                    assembled = zlib.decompress(base64.b64decode(assembled.encode("ascii"))).decode("utf-8", errors="replace")
+                except Exception:
+                    return None
             self.completed_version = version
             self.completed_text = assembled
             return assembled
         return None
+
+
+def encode_look_chunks(text: str) -> Tuple[List[str], bool]:
+    if not text:
+        return [], False
+    try:
+        comp = base64.b64encode(zlib.compress(text.encode("utf-8"), level=6)).decode("ascii")
+        if len(comp) < len(text):
+            return [comp[i : i + CHUNK_SIZE] for i in range(0, len(comp), CHUNK_SIZE)], True
+    except Exception:
+        pass
+    return [text[i : i + CHUNK_SIZE] for i in range(0, len(text), CHUNK_SIZE)], False
 
 
 def chunk_look(text: str) -> List[str]:
@@ -234,7 +255,7 @@ class GhostPeer:
     def _send_look_chunks(self) -> None:
         if not self.my_look_text or self.peer_id is None:
             return
-        chunks = chunk_look(self.my_look_text)
+        chunks, is_z = encode_look_chunks(self.my_look_text)
         total = len(chunks)
         for i, data in enumerate(chunks):
             self._send(
@@ -244,6 +265,7 @@ class GhostPeer:
                     "ver": self.my_look_version,
                     "i": i,
                     "n": total,
+                    "z": 1 if is_z else 0,
                     "d": data,
                 }
             )
@@ -317,6 +339,7 @@ class GhostPeer:
                     int(msg.get("i", 0)),
                     int(msg.get("n", 0)),
                     str(msg.get("d", "")),
+                    bool(msg.get("z", 0)),
                 )
                 if assembled:
                     self.my_look_version += 1
@@ -613,10 +636,13 @@ class P2PDaemon:
         return None
 
     def _send_look_to(self, pid: int, ver: int, text: str, addr: Tuple[str, int]) -> None:
-        chunks = chunk_look(text)
+        chunks, is_z = encode_look_chunks(text)
         total = len(chunks)
         for i, data in enumerate(chunks):
-            self._send_to({"t": "look", "pid": pid, "ver": ver, "i": i, "n": total, "d": data}, addr)
+            self._send_to(
+                {"t": "look", "pid": pid, "ver": ver, "i": i, "n": total, "z": 1 if is_z else 0, "d": data},
+                addr,
+            )
 
     def _write_peer_look_file(self, pid: int, ver: int, text: str) -> None:
         look_path = self.ipc_dir / "peer_looks" / f"peer_{pid}.look"
@@ -685,7 +711,7 @@ class P2PDaemon:
             elif mtype == "look":
                 ver = int(msg.get("ver", 0))
                 assembled = peer.look_reassembler.add_chunk(
-                    ver, int(msg.get("i", 0)), int(msg.get("n", 0)), str(msg.get("d", ""))
+                    ver, int(msg.get("i", 0)), int(msg.get("n", 0)), str(msg.get("d", "")), bool(msg.get("z", 0))
                 )
                 if assembled:
                     peer.look_version = ver
@@ -762,7 +788,7 @@ class P2PDaemon:
                 peer = self.peers[pid]
                 ver = int(msg.get("ver", 0))
                 assembled = peer.look_reassembler.add_chunk(
-                    ver, int(msg.get("i", 0)), int(msg.get("n", 0)), str(msg.get("d", ""))
+                    ver, int(msg.get("i", 0)), int(msg.get("n", 0)), str(msg.get("d", "")), bool(msg.get("z", 0))
                 )
                 if assembled:
                     peer.look_version = ver

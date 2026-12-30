@@ -46,15 +46,28 @@ M.CAST_CLIPS = {
   },
 }
 
+local function isRuntimeInstance(p)
+  if p == nil or p == "" then return true end
+  if p:find("/Engine/Transient", 1, true) ~= nil then return true end
+  if p:find(":", 1, true) ~= nil then return true end
+  if p:find("MaterialInstanceDynamic", 1, true) ~= nil then return true end
+  return false
+end
+
 local function materialId(m)
-  local p = pathOf(m)
-  if isTransient(p) then
+  local cur = m
+  for _ = 1, 6 do
+    if not valid(cur) then return nil end
+    local p = pathOf(cur)
+    if p and not isRuntimeInstance(p) then
+      return p
+    end
     local parent = nil
-    pcall(function() parent = m.Parent end)
-    p = pathOf(parent)
-    if isTransient(p) then return nil end
+    pcall(function() parent = cur.Parent end)
+    if not valid(parent) or parent == cur then break end
+    cur = parent
   end
-  return p
+  return nil
 end
 
 local function paramsOf(m)
@@ -229,11 +242,25 @@ function M.readLook(pawn)
     pcall(addMaterials, c, pre, lines)
   end
 
-  for _, c in ipairs(childrenOf(head)) do
-    addPiece(c)
-    for _, g in ipairs(childrenOf(c)) do
-      addPiece(g)
+  local seenComps = {}
+  local function walkChildren(parentComp, depth)
+    if depth > 3 then return end
+    for _, c in ipairs(childrenOf(parentComp)) do
+      local addr = nil
+      pcall(function() addr = c:GetAddress() end)
+      if addr and not seenComps[addr] then
+        seenComps[addr] = true
+        addPiece(c)
+        walkChildren(c, depth + 1)
+      end
     end
+  end
+
+  walkChildren(head, 1)
+  local rootComp = nil
+  pcall(function() rootComp = pawn.RootComponent end)
+  if valid(rootComp) and rootComp ~= head then
+    walkChildren(rootComp, 1)
   end
 
   for _, l in ipairs(wandLines or {}) do lines[#lines + 1] = l end

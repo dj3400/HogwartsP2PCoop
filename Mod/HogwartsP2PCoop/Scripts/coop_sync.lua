@@ -420,13 +420,17 @@ local function readCameraInfo(pc, pawn)
   return cam
 end
 
+local lastCastKey = ""
 local function emitCast(kind, what)
   local now = os.clock()
-  if now - lastCastTime < 0.22 then return end
+  local clean = tostring(what or ""):gsub("[^%w_%.]", "_"):sub(1, 64)
+  local key = tostring(kind) .. ":" .. clean
+  local minGap = (key == lastCastKey) and 0.18 or 0.06
+  if now - lastCastTime < minGap then return end
   lastCastTime = now
+  lastCastKey = key
   castSeq = (castSeq % 60000) + 1
   M.castsSent = M.castsSent + 1
-  local clean = tostring(what or ""):gsub("[^%w_%.]", "_"):sub(1, 64)
   -- Casting an offensive spell automatically cancels Lumos in Hogwarts Legacy
   if kind == "light" or kind == "heavy" or kind == "protego" then
     lumosState = 0
@@ -497,6 +501,7 @@ function M.ensureWandHooks(pawn)
   local targets = {
     { path .. ":OnSpellCasted", "cast" },
     { path .. ":OnSpell_Pressed", "press" },
+    { path .. ":CastSpell", "cast" },
     { path .. ":OnProtego_Pressed", "protego" },
     { path .. ":CastProtego", "protego" },
   }

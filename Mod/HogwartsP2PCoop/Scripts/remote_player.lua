@@ -110,7 +110,7 @@ end
 local function setMaterials(comp, prefix, look)
   for k = 0, 15 do
     local id = look[prefix .. k]
-    if id then
+    if id and not id:find(":", 1, true) and not id:find("MaterialInstanceDynamic", 1, true) then
       local m = loadAsset(id)
       if m then
         pcall(function() comp:SetMaterial(k, m) end)
@@ -126,12 +126,22 @@ local function showComp(comp)
   pcall(function() comp.VisibilityBasedAnimTickOption = 0 end)
 end
 
-local function setActorTransform(actor, loc, rot)
-  local ok = false
-  pcall(function() ok = actor:K2_TeleportTo(loc, rot) end)
-  if not ok then
-    pcall(function() actor:K2_SetActorLocation(loc, false, {}, true) end)
-    pcall(function() actor:K2_SetActorRotation(rot, true) end)
+local function setActorTransform(actor, loc, rot, teleport)
+  if teleport then
+    local ok = false
+    pcall(function() ok = actor:K2_TeleportTo(loc, rot) end)
+    if ok then return end
+  end
+  -- Use bTeleport=false for smooth movement so cloth/robes/hair & skeleton anims NEVER snap/reset!
+  local moved = false
+  pcall(function()
+    if actor.K2_SetActorLocationAndRotation then
+      moved = actor:K2_SetActorLocationAndRotation(loc, rot, false, {}, false)
+    end
+  end)
+  if not moved then
+    pcall(function() actor:K2_SetActorLocation(loc, false, {}, false) end)
+    pcall(function() actor:K2_SetActorRotation(rot, false) end)
   end
 end
 
@@ -165,23 +175,33 @@ local function isShown(a)
   return ok
 end
 
--- ===== Visual Spell Lights & Flying Spell Bolts (100% PointLight-only, crash-proof!) =====
-local activeBolts = {} -- { light, x, y, z, vx, vy, vz, ticks }
+-- ===== Visual Spell Lights, Trails & Burst Effects (100% PointLight-only, crash-proof!) =====
+local activeBolts = {} -- { light, tail, x, y, z, px, py, pz, vx, vy, vz, ticks, r, g, b, burst, radius }
+local activeFlashes = {} -- { light, ticks, maxTicks, intensity, radius }
+local MAX_ACTIVE_BOLTS = 8
 
-local function spellColorFor(kind, spell)
+local function spellProfileFor(kind, spell)
   local l = tostring(spell or ""):lower()
-  if l:find("avada", 1, true) or l:find("crucio", 1, true) or l:find("imperio", 1, true) then
-    return 0.12, 1.0, 0.28
+  if l:find("avada", 1, true) then
+    return { r = 0.05, g = 1.0, b = 0.22, intensity = 28000, radius = 440, speed = 3200, ticks = 22, burst = 34000, aoe = false }
+  elseif l:find("crucio", 1, true) or l:find("imperio", 1, true) then
+    return { r = 0.14, g = 0.96, b = 0.30, intensity = 22000, radius = 380, speed = 2800, ticks = 20, burst = 26000, aoe = false }
+  elseif l:find("incendio", 1, true) then
+    return { r = 1.0, g = 0.24, b = 0.03, intensity = 26000, radius = 480, speed = 900, ticks = 10, burst = 30000, aoe = true }
+  elseif l:find("confringo", 1, true) or l:find("bombarda", 1, true) then
+    return { r = 1.0, g = 0.26, b = 0.04, intensity = 24000, radius = 420, speed = 2400, ticks = 22, burst = 34000, aoe = false }
+  elseif l:find("diffindo", 1, true) or l:find("expelliarmus", 1, true) then
+    return { r = 1.0, g = 0.08, b = 0.14, intensity = 20000, radius = 360, speed = 2900, ticks = 20, burst = 24000, aoe = false }
   elseif l:find("glacius", 1, true) or l:find("arresto", 1, true) then
-    return 0.22, 0.85, 1.0
+    return { r = 0.18, g = 0.88, b = 1.0, intensity = 19000, radius = 380, speed = 2600, ticks = 20, burst = 24000, aoe = false }
   elseif l:find("levioso", 1, true) or l:find("transform", 1, true) then
-    return 1.0, 0.86, 0.16
+    return { r = 1.0, g = 0.86, b = 0.12, intensity = 18000, radius = 360, speed = 2500, ticks = 20, burst = 22000, aoe = false }
   elseif l:find("accio", 1, true) or l:find("flipendo", 1, true) or l:find("depulso", 1, true) or l:find("descendo", 1, true) then
-    return 0.78, 0.24, 1.0
-  elseif kind == "heavy" or l:find("incendio", 1, true) or l:find("confringo", 1, true) or l:find("bombarda", 1, true) or l:find("diffindo", 1, true) or l:find("expelliarmus", 1, true) then
-    return 1.0, 0.24, 0.06
+    return { r = 0.74, g = 0.22, b = 1.0, intensity = 19000, radius = 380, speed = 2600, ticks = 20, burst = 24000, aoe = false }
+  elseif kind == "heavy" then
+    return { r = 1.0, g = 0.24, b = 0.06, intensity = 18000, radius = 360, speed = 2400, ticks = 21, burst = 24000, aoe = false }
   end
-  return 1.0, 0.56, 0.16
+  return { r = 1.0, g = 0.58, b = 0.18, intensity = 11000, radius = 290, speed = 2800, ticks = 19, burst = 14000, aoe = false }
 end
 
 local function spawnLightActor(world, loc, intensity, radius, r, g, b)
@@ -207,6 +227,17 @@ local function spawnLightActor(world, loc, intensity, radius, r, g, b)
   return valid(a) and a or nil
 end
 
+local function spawnFlash(world, loc, intensity, radius, r, g, b, ticks)
+  if #activeFlashes >= 6 then
+    local old = table.remove(activeFlashes, 1)
+    pcall(function() if old and valid(old.light) then old.light:K2_DestroyActor() end end)
+  end
+  local light = spawnLightActor(world, loc, intensity, radius, r, g, b)
+  if light then
+    activeFlashes[#activeFlashes + 1] = { light = light, ticks = ticks, maxTicks = ticks, intensity = intensity, radius = radius }
+  end
+end
+
 local function getWandWorldPos(rec)
   if rec and valid(rec.head) and rec.wandSocket then
     local sloc = nil
@@ -223,6 +254,18 @@ local function spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
   if not (valid(world) and rec and rec.pos) then return end
   local fwdRad = math.rad((rec.yaw or 0) + 90.0)
   local ox, oy, oz = getWandWorldPos(rec)
+  local prof = spellProfileFor(kind, spell)
+
+  -- Store spell color on peer for synchronized wand-tip muzzle glow
+  rec.flashColor = { prof.r, prof.g, prof.b }
+
+  if prof.aoe then
+    -- Close-range AoE flame ring burst (e.g., Incendio)
+    local bx = ox + math.cos(fwdRad) * 140.0
+    local by = oy + math.sin(fwdRad) * 140.0
+    spawnFlash(world, { X = bx, Y = by, Z = oz }, prof.burst, prof.radius + 120, prof.r, prof.g, prof.b, 12)
+    return
+  end
 
   local dx, dy, dz
   if tx and ty and (math.abs(tx) + math.abs(ty)) > 10.0 then
@@ -232,29 +275,66 @@ local function spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
   end
   local len = math.sqrt(dx * dx + dy * dy + dz * dz)
   if len < 1.0 then dx, dy, dz, len = math.cos(fwdRad), math.sin(fwdRad), 0.0, 1.0 end
-  local speed = (kind == "heavy") and 2300.0 or 2700.0
-  local vx, vy, vz = (dx / len) * speed, (dy / len) * speed, (dz / len) * speed
+  local vx, vy, vz = (dx / len) * prof.speed, (dy / len) * prof.speed, (dz / len) * prof.speed
 
-  local r, g, b = spellColorFor(kind, spell)
+  if #activeBolts >= MAX_ACTIVE_BOLTS then
+    local old = table.remove(activeBolts, 1)
+    pcall(function() if old and valid(old.light) then old.light:K2_DestroyActor() end end)
+    pcall(function() if old and valid(old.tail) then old.tail:K2_DestroyActor() end end)
+  end
+
   local loc = { X = ox, Y = oy, Z = oz }
-  local light = spawnLightActor(world, loc, (kind == "heavy") and 16000 or 9500, 320, r, g, b)
+  local light = spawnLightActor(world, loc, prof.intensity, prof.radius, prof.r, prof.g, prof.b)
+  local tail = spawnLightActor(world, loc, prof.intensity * 0.45, prof.radius * 0.75, prof.r, prof.g, prof.b)
   if light then
-    activeBolts[#activeBolts + 1] = { light = light, x = ox, y = oy, z = oz, vx = vx, vy = vy, vz = vz, ticks = 21 }
+    activeBolts[#activeBolts + 1] = {
+      light = light, tail = tail,
+      x = ox, y = oy, z = oz, px = ox, py = oy, pz = oz,
+      vx = vx, vy = vy, vz = vz,
+      ticks = prof.ticks, r = prof.r, g = prof.g, b = prof.b,
+      burst = prof.burst, radius = prof.radius,
+    }
   end
 end
 
-local function stepBolts()
+local function stepBolts(world)
   for i = #activeBolts, 1, -1 do
     local b = activeBolts[i]
     b.ticks = b.ticks - 1
     if b.ticks <= 0 or not valid(b.light) then
+      if valid(world) and b.burst and b.burst > 0 then
+        spawnFlash(world, { X = b.x, Y = b.y, Z = b.z }, b.burst, b.radius + 90, b.r, b.g, b.b, 6)
+      end
       pcall(function() if valid(b.light) then b.light:K2_DestroyActor() end end)
+      pcall(function() if valid(b.tail) then b.tail:K2_DestroyActor() end end)
       table.remove(activeBolts, i)
     else
+      b.px, b.py, b.pz = b.x, b.y, b.z
       b.x = b.x + b.vx * TICK_DT
       b.y = b.y + b.vy * TICK_DT
       b.z = b.z + b.vz * TICK_DT
-      setActorTransform(b.light, { X = b.x, Y = b.y, Z = b.z }, { Pitch = 0, Yaw = 0, Roll = 0 })
+      local rot = { Pitch = 0, Yaw = 0, Roll = 0 }
+      setActorTransform(b.light, { X = b.x, Y = b.y, Z = b.z }, rot, false)
+      if valid(b.tail) then
+        setActorTransform(b.tail, { X = b.px, Y = b.py, Z = b.pz }, rot, false)
+      end
+    end
+  end
+
+  for i = #activeFlashes, 1, -1 do
+    local f = activeFlashes[i]
+    f.ticks = f.ticks - 1
+    if f.ticks <= 0 or not valid(f.light) then
+      pcall(function() if valid(f.light) then f.light:K2_DestroyActor() end end)
+      table.remove(activeFlashes, i)
+    else
+      local ratio = f.ticks / math.max(1, f.maxTicks)
+      pcall(function()
+        local lc = f.light.PointLightComponent or f.light.LightComponent
+        if valid(lc) then
+          lc:SetIntensity(f.intensity * ratio)
+        end
+      end)
     end
   end
 end
@@ -262,8 +342,13 @@ end
 local function clearBolts()
   for _, b in ipairs(activeBolts) do
     pcall(function() if valid(b.light) then b.light:K2_DestroyActor() end end)
+    pcall(function() if valid(b.tail) then b.tail:K2_DestroyActor() end end)
+  end
+  for _, f in ipairs(activeFlashes) do
+    pcall(function() if valid(f.light) then f.light:K2_DestroyActor() end end)
   end
   activeBolts = {}
+  activeFlashes = {}
 end
 
 local peers = {}
@@ -330,9 +415,10 @@ local function playAnim(rec, kind, rate)
   end
   local r = rate or 1.0
   if kind == "run" and rec.studentRun then r = 1.8 end
-  if rec.rate ~= r then
-    pcall(function() m:SetPlayRate(r) end)
-    rec.rate = r
+  local qr = math.floor(r * 12.5 + 0.5) / 12.5
+  if rec.rate ~= qr then
+    pcall(function() m:SetPlayRate(qr) end)
+    rec.rate = qr
   end
 end
 
@@ -352,26 +438,27 @@ local function updateWandLight(world, rec)
     rec.wandLight = spawnLightActor(world, { X = lx, Y = ly, Z = lz }, 3800, 480, 0.88, 0.95, 1.0)
   end
   if valid(rec.wandLight) then
-    setActorTransform(rec.wandLight, { X = lx, Y = ly, Z = lz }, { Pitch = 0, Yaw = 0, Roll = 0 })
+    setActorTransform(rec.wandLight, { X = lx, Y = ly, Z = lz }, { Pitch = 0, Yaw = 0, Roll = 0 }, false)
     pcall(function()
       local lc = rec.wandLight.PointLightComponent or rec.wandLight.LightComponent
       if valid(lc) then
         if (rec.protegoTicks or 0) > 0 then
-          lc:SetIntensity(9000)
-          lc:SetAttenuationRadius(360)
-          lc:SetLightColor({ R = 0.2, G = 0.65, B = 1.0, A = 1.0 }, true)
-        elseif (rec.utilTicks or 0) > 0 then
-          lc:SetIntensity(4500)
+          lc:SetIntensity(14000)
           lc:SetAttenuationRadius(420)
-          lc:SetLightColor({ R = 0.72, G = 0.88, B = 1.0, A = 1.0 }, true)
+          lc:SetLightColor({ R = 0.15, G = 0.62, B = 1.0, A = 1.0 }, true)
+        elseif (rec.utilTicks or 0) > 0 then
+          lc:SetIntensity(7500)
+          lc:SetAttenuationRadius(520)
+          lc:SetLightColor({ R = 0.65, G = 0.88, B = 1.0, A = 1.0 }, true)
         elseif (rec.flashTicks or 0) > 0 then
-          lc:SetIntensity(5200)
-          lc:SetAttenuationRadius(260)
-          lc:SetLightColor({ R = 1.0, G = 0.55, B = 0.18, A = 1.0 }, true)
+          local fc = rec.flashColor or { 1.0, 0.55, 0.18 }
+          lc:SetIntensity(11000)
+          lc:SetAttenuationRadius(340)
+          lc:SetLightColor({ R = fc[1], G = fc[2], B = fc[3], A = 1.0 }, true)
         else
-          lc:SetIntensity(3800)
-          lc:SetAttenuationRadius(480)
-          lc:SetLightColor({ R = 0.88, G = 0.95, B = 1.0, A = 1.0 }, true)
+          lc:SetIntensity(5200)
+          lc:SetAttenuationRadius(620)
+          lc:SetLightColor({ R = 0.92, G = 0.96, B = 1.0, A = 1.0 }, true)
         end
       end
     end)
@@ -385,10 +472,30 @@ function M.playCast(world, pid, kind, spell, tx, ty, tz)
     return
   end
   if kind == "utility" then
-    rec.utilTicks = 15
+    rec.utilTicks = 18
     if valid(rec.wand) then
       pcall(function() rec.wand:SetActorHiddenInGame(false) end)
     end
+    local utilClipPath = (rec.look and rec.look["cast.light.1"]) or (app.CAST_CLIPS.light and app.CAST_CLIPS.light[1])
+    if utilClipPath then
+      local clip = castClipCache[utilClipPath]
+      if not (clip and valid(clip)) then
+        clip = loadAsset(utilClipPath)
+        castClipCache[utilClipPath] = clip
+      end
+      if clip then
+        pcall(function()
+          local m = rec.head.SkeletalMeshComponent
+          m:SetAnimationMode(1)
+          m:PlayAnimation(clip, false)
+          m:SetPlayRate(0.75)
+          rec.playing, rec.playingAt, rec.rate = "cast:utility", nil, 0.75
+          rec.castTicks = 14
+        end)
+      end
+    end
+    local lx, ly, lz = getWandWorldPos(rec)
+    spawnFlash(world, { X = lx, Y = ly, Z = lz }, 9000, 560, 0.65, 0.88, 1.0, 12)
     rec.castsPlayed = (rec.castsPlayed or 0) + 1
     ipc.log("peer " .. tostring(pid) .. " (" .. tostring(rec.name) .. ") utility [" .. tostring(spell) .. "]")
     return
@@ -564,7 +671,7 @@ end
 
 function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
   if not valid(world) then return end
-  stepBolts()
+  stepBolts(world)
 
   -- If peerList is nil (transient file lock during Python os.replace), keep all peers untouched!
   if peerList == nil then return end
@@ -578,9 +685,9 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
 
       local needsBuild = (not rec)
         or (not valid(rec.head))
-        or (pdata.look_ver > 0 and rec.lookVer ~= pdata.look_ver and (now - (rec.lastBuildAt or 0) >= 3))
+        or (pdata.look_ver > 0 and rec.lookVer ~= pdata.look_ver and (now - (rec.lastBuildAt or 0) >= 1))
 
-      if needsBuild and (now - (rec and rec.lastBuildAt or 0) >= 2) then
+      if needsBuild and (now - (rec and rec.lastBuildAt or 0) >= 1) then
         if not rec then peers[pdata.pid] = { pid = pdata.pid, extras = {}, missTicks = 0 }; rec = peers[pdata.pid] end
         rec.lastBuildAt = now
         buildPeer(pdata.pid, pdata, world, fallbackLookText)
@@ -600,10 +707,11 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         local cur = rec.pos or { X = pdata.x, Y = pdata.y, Z = pdata.z }
         local dx, dy, dz = pdata.x - cur.X, pdata.y - cur.Y, pdata.z - cur.Z
         local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-        local alpha = (dist > 1800) and 1.0 or 0.45
+        local isBigJump = dist > 1500
+        local alpha = isBigJump and 1.0 or 0.38
         rec.pos = { X = cur.X + dx * alpha, Y = cur.Y + dy * alpha, Z = cur.Z + dz * alpha }
-        rec.yaw = (dist > 1800) and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.48)
-        setActorTransform(rec.head, rec.pos, { Pitch = pdata.pitch or 0, Yaw = rec.yaw, Roll = pdata.roll or 0 })
+        rec.yaw = isBigJump and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.42)
+        setActorTransform(rec.head, rec.pos, { Pitch = pdata.pitch or 0, Yaw = rec.yaw, Roll = pdata.roll or 0 }, isBigJump)
 
         -- Keep wand visible in hand (and update manual hand offset if no socket matched)
         if valid(rec.wand) then
@@ -614,7 +722,7 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
             local wx = rec.pos.X + math.cos(fwdRad) * 34.0 + math.cos(rightRad) * 20.0
             local wy = rec.pos.Y + math.sin(fwdRad) * 34.0 + math.sin(rightRad) * 20.0
             local wz = rec.pos.Z + 112.0
-            setActorTransform(rec.wand, { X = wx, Y = wy, Z = wz }, { Pitch = 0, Yaw = rec.yaw, Roll = 0 })
+            setActorTransform(rec.wand, { X = wx, Y = wy, Z = wz }, { Pitch = 0, Yaw = rec.yaw, Roll = 0 }, false)
           end
         end
         if (rec.protegoTicks or 0) > 0 then rec.protegoTicks = rec.protegoTicks - 1 end
@@ -628,22 +736,42 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
           M.playCast(world, pdata.pid, c.kind, c.spell, c.tx, c.ty, c.tz)
         end
 
-        local sp = pdata.speed or 0
+        -- Smooth velocity + hysteresis prevents choppy animation restarts!
+        local rawSp = pdata.speed or 0
+        rec.smoothSpeed = (rec.smoothSpeed or rawSp) * 0.65 + rawSp * 0.35
+        local sp = rec.smoothSpeed
         local vz = pdata.vz or 0
         if (rec.castTicks or 0) > 0 then
           rec.castTicks = rec.castTicks - 1
-          -- Allow snappy transition back to sprint/run near the end of a cast animation
-          if rec.castTicks == 0 or (sp > 280 and rec.castTicks < 8) then
+          if rec.castTicks == 0 or (sp > 300 and rec.castTicks < 8) then
             rec.castTicks = 0
             rec.playing = nil
           end
         end
         if (rec.castTicks or 0) == 0 then
-          if math.abs(vz) > 250 or pdata.flying == 1 then
+          local curAnim = rec.locoState or "idle"
+          local nextAnim = curAnim
+          if math.abs(vz) > 260 or pdata.flying == 1 then
+            nextAnim = "fall"
+          elseif curAnim == "idle" then
+            if sp > 45 then nextAnim = (sp > 350) and "run" or "walk" end
+          elseif curAnim == "walk" then
+            if sp < 18 then nextAnim = "idle"
+            elseif sp > 350 then nextAnim = "run" end
+          elseif curAnim == "run" then
+            if sp < 18 then nextAnim = "idle"
+            elseif sp < 260 then nextAnim = "walk" end
+          else
+            if sp < 25 then nextAnim = "idle"
+            elseif sp < 320 then nextAnim = "walk"
+            else nextAnim = "run" end
+          end
+          rec.locoState = nextAnim
+          if nextAnim == "fall" then
             playAnim(rec, "fall")
-          elseif sp < 25 then
+          elseif nextAnim == "idle" then
             playAnim(rec, "idle")
-          elseif sp < 310 then
+          elseif nextAnim == "walk" then
             playAnim(rec, "walk", math.max(0.7, math.min(1.45, sp / 170)))
           else
             playAnim(rec, "run", math.max(0.65, math.min(1.3, sp / 670)))
