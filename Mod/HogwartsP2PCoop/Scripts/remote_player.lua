@@ -12,8 +12,8 @@ local PL_PATH  = "/Script/Engine.PointLight"
 local STATIC_PATH = "/Script/Engine.StaticMeshActor"
 local TEXT_PATH   = "/Script/Engine.TextRenderActor"
 local SPHERE_PATH = "/Engine/BasicShapes/Sphere.Sphere"
-local TICK_DT  = 0.05  -- 20 Hz
-local MISS_LIMIT = 60  -- 60 ticks (3 seconds) before despawning a missing peer
+local TICK_DT  = 0.0167 -- ~60 Hz
+local MISS_LIMIT = 180  -- 180 ticks (~3 seconds) before despawning a missing peer
 
 local assetCache = {}
 local smaClassCache = nil
@@ -378,7 +378,7 @@ local function spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
   local light = spawnLightActor(world, loc, (kind == "heavy") and 14000 or 8500, 300, r, g, b)
   local orb = spawnOrbActor(world, loc, (kind == "heavy") and 0.24 or 0.15)
   if light or orb then
-    activeBolts[#activeBolts + 1] = { light = light, orb = orb, x = ox, y = oy, z = oz, vx = vx, vy = vy, vz = vz, ticks = 14 }
+    activeBolts[#activeBolts + 1] = { light = light, orb = orb, x = ox, y = oy, z = oz, vx = vx, vy = vy, vz = vz, ticks = 42 }
   end
 end
 
@@ -531,7 +531,7 @@ function M.playCast(world, pid, kind, spell, tx, ty, tz)
     return
   end
   if kind == "utility" then
-    rec.utilTicks = 10
+    rec.utilTicks = 30
     if valid(rec.wand) then
       pcall(function() rec.wand:SetActorHiddenInGame(false) end)
       rec.wandTicks = math.ceil(5.0 / TICK_DT)
@@ -572,9 +572,9 @@ function M.playCast(world, pid, kind, spell, tx, ty, tz)
       rec.wandTicks = math.ceil(8.0 / TICK_DT)
     end
     if kind == "protego" then
-      rec.protegoTicks = 14
+      rec.protegoTicks = 42
     else
-      rec.flashTicks = 4
+      rec.flashTicks = 12
       spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
     end
     ipc.log("peer " .. tostring(pid) .. " (" .. tostring(rec.name) .. ") cast " .. tostring(kind) .. " [" .. tostring(spell) .. "]")
@@ -747,9 +747,9 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         local cur = rec.pos or { X = pdata.x, Y = pdata.y, Z = pdata.z }
         local dx, dy, dz = pdata.x - cur.X, pdata.y - cur.Y, pdata.z - cur.Z
         local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-        local alpha = (dist > 1800) and 1.0 or 0.5
+        local alpha = (dist > 1800) and 1.0 or 0.34
         rec.pos = { X = cur.X + dx * alpha, Y = cur.Y + dy * alpha, Z = cur.Z + dz * alpha }
-        rec.yaw = (dist > 1800) and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.5)
+        rec.yaw = (dist > 1800) and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.38)
         setActorTransform(rec.head, rec.pos, { Pitch = pdata.pitch or 0, Yaw = rec.yaw, Roll = pdata.roll or 0 })
 
         -- Keep wand visible in hand (and update manual hand offset if no socket matched)
@@ -776,20 +776,25 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
           M.playCast(world, pdata.pid, c.kind, c.spell, c.tx, c.ty, c.tz)
         end
 
+        local sp = pdata.speed or 0
+        local vz = pdata.vz or 0
         if (rec.castTicks or 0) > 0 then
           rec.castTicks = rec.castTicks - 1
-          if rec.castTicks == 0 then rec.playing = nil end
-        else
-          local sp = pdata.speed or 0
-          local vz = pdata.vz or 0
+          -- Allow snappy transition back to sprint/run near the end of a cast animation
+          if rec.castTicks == 0 or (sp > 280 and rec.castTicks < 16) then
+            rec.castTicks = 0
+            rec.playing = nil
+          end
+        end
+        if (rec.castTicks or 0) == 0 then
           if math.abs(vz) > 250 or pdata.flying == 1 then
             playAnim(rec, "fall")
-          elseif sp < 35 then
+          elseif sp < 25 then
             playAnim(rec, "idle")
           elseif sp < 310 then
-            playAnim(rec, "walk", math.max(0.7, math.min(1.4, sp / 170)))
+            playAnim(rec, "walk", math.max(0.7, math.min(1.45, sp / 170)))
           else
-            playAnim(rec, "run", math.max(0.6, math.min(1.25, sp / 670)))
+            playAnim(rec, "run", math.max(0.65, math.min(1.3, sp / 670)))
           end
         end
       end

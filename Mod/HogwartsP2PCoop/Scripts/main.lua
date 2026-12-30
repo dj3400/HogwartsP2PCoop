@@ -202,7 +202,7 @@ if not ipc.isOverlayAlive() then
   launchOverlayProcess(true)
 end
 
-LoopAsync(50, function()
+LoopAsync(16, function()
   ExecuteInGameThread(function()
     pcall(function()
       tickCount = tickCount + 1
@@ -220,7 +220,7 @@ LoopAsync(50, function()
           })
           ipc.log("Left playable world (menu/loading) - cleared remote peers")
         end
-        if tickCount % 20 == 0 then
+        if tickCount % 60 == 0 then
           writeModStatus(nil)
         end
         return
@@ -260,7 +260,7 @@ LoopAsync(50, function()
       end)
       remote.syncTick(world, peerList, castsMap, lastLookText, os.time(), camPos)
 
-      if tickCount % 4 == 0 then
+      if tickCount % 8 == 0 then
         local dmgMap = ipc.readPeersDmg()
         if dmgMap then sync.processIncomingDamage(pawn, dmgMap) end
         local revMap = ipc.readPeersRevive()
@@ -274,8 +274,8 @@ LoopAsync(50, function()
         end
       end
 
-      -- 3. Slow periodic tasks (1 Hz)
-      if tickCount % 20 == 0 then
+      -- 3. Slow periodic tasks (~1 Hz)
+      if tickCount % 60 == 0 then
         local now = os.time()
         pcall(sync.ensureWandHooks, pawn)
         if (not lastLookText) or (now - lastLookCheck >= 5) then
