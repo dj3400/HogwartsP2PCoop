@@ -3,6 +3,7 @@
 -- flying magical spell bolt projectiles!
 local ipc = require("ipc")
 local app = require("appearance")
+local appRep = require("appearance_replication")
 local spellRep = require("spell_replication")
 
 local M = {}
@@ -402,128 +403,11 @@ local function buildPeer(pid, pdata, world, fallbackLookText)
   peers[pid] = rec
   clearPeer(rec)
 
-  local peerLookText = ipc.readPeerLook(pid)
-  local usedFallback = (peerLookText == nil)
-  local lookText = peerLookText or fallbackLookText
-  local look = app.parseLook(lookText)
-  local smaClass = getSmaClass()
-  if not valid(smaClass) then return false end
-
-  local headMesh = loadAsset(look["head.mesh"])
-  if not headMesh and fallbackLookText then
-    local fb = app.parseLook(fallbackLookText)
-    headMesh = loadAsset(fb["head.mesh"])
-    if headMesh then
-      look = fb
-      usedFallback = true
-    end
+  local ok = appRep.applyCharacterAppearance(rec, pid, pdata, world, fallbackLookText)
+  if ok and valid(rec.head) then
+    playAnim(rec, "idle")
   end
-  if not headMesh then return false end
-
-  local spawnLoc = { X = pdata.x, Y = pdata.y, Z = pdata.z }
-  local spawnRot = { Pitch = pdata.pitch or 0, Yaw = pdata.yaw or 0, Roll = pdata.roll or 0 }
-
-  local okHead, head = pcall(spawnPiece, world, smaClass, spawnLoc, spawnRot, headMesh, nil, look, "head.mat.", nil)
-  if not (okHead and valid(head)) then
-    ipc.log("peer " .. pid .. ": head spawn failed: " .. tostring(head))
-    return false
-  end
-
-  rec.head = head
-  rec.look = look
-  rec.usedFallback = usedFallback
-  rec.lookVer = usedFallback and 0 or (pdata.look_ver or 0)
-  rec.name = pdata.name
-  rec.is_ghost = pdata.is_ghost
-  rec.pos = { X = spawnLoc.X, Y = spawnLoc.Y, Z = spawnLoc.Z }
-  rec.yaw = spawnRot.Yaw
-  rec.missTicks = 0
-  rec.playing, rec.playingAt, rec.rate, rec.clipCache, rec.clipTried = nil, nil, nil, nil, nil
-
-  local leader = head.SkeletalMeshComponent
-  playAnim(rec, "idle")
-
-  local n = tonumber(look.pieces or "0") or 0
-  local spawned = 0
-  for i = 1, n do
-    local m = loadAsset(look["piece." .. i .. ".mesh"])
-    if m then
-      local okP, pieceActor = pcall(
-        spawnPiece, world, smaClass, spawnLoc, spawnRot, m,
-        look["piece." .. i .. ".socket"], look, "piece." .. i .. ".mat.", leader
-      )
-      if okP and valid(pieceActor) then
-        rec.extras[#rec.extras + 1] = pieceActor
-        spawned = spawned + 1
-      end
-    end
-  end
-
-local function findWandSocket(leader, preferred)
-  if not valid(leader) then return nil end
-  local function hasSocket(name)
-    if not name or name == "" or name == "None" then return false end
-    local ok = false
-    pcall(function()
-      if leader.DoesSocketExist and leader:DoesSocketExist(FName(name)) then ok = true end
-    end)
-    if ok then return true end
-    pcall(function()
-      if leader.GetBoneIndex and leader:GetBoneIndex(FName(name)) >= 0 then ok = true end
-    end)
-    return ok
-  end
-  if hasSocket(preferred) then return preferred end
-  for _, cand in ipairs(WAND_SOCKET_CANDIDATES) do
-    if hasSocket(cand) then return cand end
-  end
-  return nil
-end
-
-local function spawnWandPiece(world, smaClass, spawnLoc, spawnRot, wandMesh, look, leader)
-  local a = world:SpawnActor(smaClass, spawnLoc, spawnRot)
-  if not valid(a) then return nil, nil, false end
-  pcall(function() a:SetActorEnableCollision(false) end)
-  local c = a.SkeletalMeshComponent
-  if not valid(c) then return nil, nil, false end
-  c:SetSkeletalMesh(wandMesh, false)
-  setMaterials(c, "wand.mat.", look)
-  showComp(c)
-  pcall(function() a:SetActorHiddenInGame(false) end)
-
-  -- NEVER call SetMasterPoseComponent on a wand (different skeleton collapses it to invisible!)
-  local sock = findWandSocket(leader, look["wand.socket"])
-  if sock then
-    pcall(function() c:K2_AttachToComponent(leader, FName(sock), 2, 2, 2, false) end)
-    return a, sock, false
-  end
-  return a, nil, true
-end
-
-  local wandMesh = loadAsset(look["wand.mesh"])
-  if wandMesh then
-    local okW, w, sock, manual = pcall(spawnWandPiece, world, smaClass, spawnLoc, spawnRot, wandMesh, look, leader)
-    if okW and valid(w) then
-      rec.wand = w
-      rec.wandSocket = sock
-      rec.wandManual = manual == true
-      ipc.log(string.format("peer %d wand attached: socket=%s manual=%s", pid, tostring(sock or "none"), tostring(rec.wandManual)))
-    end
-  end
-
-  local shownCount = 0
-  for _, a in ipairs(rec.extras) do
-    if isShown(a) then shownCount = shownCount + 1 end
-  end
-  rec.piecesShown = shownCount
-  rec.piecesTotal = n
-  rec.ready = isShown(head) and (spawned > 0 or n == 0)
-  ipc.log(string.format(
-    "peer %d (%s%s): BUILT ready=%s fallback=%s head=%s pieces=%d/%d pos=(%.0f,%.0f,%.0f)",
-    pid, tostring(rec.name), rec.is_ghost and ", GHOST" or "",
-    tostring(rec.ready), tostring(rec.usedFallback == true), tostring(isShown(head)), shownCount, n, spawnLoc.X, spawnLoc.Y, spawnLoc.Z
-  ))
-  return rec.ready
+  return ok
 end
 
 local function lerpAngle(a, b, t)

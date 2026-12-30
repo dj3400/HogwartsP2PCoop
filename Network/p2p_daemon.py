@@ -775,6 +775,9 @@ class P2PDaemon:
                 host_name = str(msg.get("host_name", "Host"))
                 if 0 not in self.peers:
                     self.peers[0] = PeerRecord(0, host_name, self.host_addr)
+                if self.local_look_text:
+                    self._broadcast_local_look()
+                    self.last_look_broadcast = now
                 print(f"[P2P Join] Connected as Peer {self.local_peer_id} to {host_name}", flush=True)
             elif mtype == "full":
                 print(f"[P2P Join] Room is full (max {msg.get('max', MAX_PLAYERS)} players).", flush=True)
