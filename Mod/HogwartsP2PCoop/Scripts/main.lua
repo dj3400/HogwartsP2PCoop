@@ -1,9 +1,10 @@
 -- HogwartsP2PCoop v0.5 (UE4SS 3.0.1) - 1-4 Player Peer-to-Peer Co-op Mod
 -- P2P Multiplayer First! (Ghost is strictly optional for solo testing only.)
 -- Hotkeys:
+--   F5  : Teleport to Peer 1 (or summon Ghost in solo test)
 --   F6  : [Solo Test Only] Toggle Ghost UDP peer ON / OFF (Host only)
 --   F7  : [Solo Test Only] Cycle Ghost mode (follow -> orbit -> mirror)
---   F8  : Teleport to Peer 1 (or summon Ghost in solo test)
+--   F8  : Toggle Host / Join Overlay (handled globally by Network\overlay.py)
 --   F9  : Log live P2P status & diagnostics to %LOCALAPPDATA%\HogwartsP2PCoop\mod.log
 --   F10 : [Solo Test Only] Toggle Ghost Combat Assist ON / OFF
 --   F11 : Rennervate Party Revive / Heal ping to co-op teammates
@@ -43,6 +44,7 @@ local lastLookShape = nil
 local lastLookCheck = 0
 local inWorldReported = false
 local lastMeta = nil
+local lastOverlayCmdSeq = 0
 local tickCount = 0
 
 local function jesc(s)
@@ -80,29 +82,31 @@ local function writeModStatus(state)
   ipc.writeAtomic("mod_status.json", json)
 end
 
+local function teleportToFirstPeer(source)
+  local pos, name, isGhost = remote.getFirstPeerPos()
+  if isGhost or not pos then
+    ipc.sendCommand("summon_ghost")
+  else
+    local pawn = getLocalPawn()
+    if valid(pawn) then
+      local target = { X = pos.X + 150, Y = pos.Y, Z = pos.Z + 110 }
+      pcall(function() pawn:K2_TeleportTo(target, pawn:K2_GetActorRotation()) end)
+      ipc.log(tostring(source or "TP") .. ": teleported to peer " .. tostring(name))
+    end
+  end
+end
+
 local function registerHotkeys()
   if not RegisterKeyBind then return end
   pcall(function()
+    RegisterKeyBind(Key.F5, function()
+      ExecuteInGameThread(function() teleportToFirstPeer("F5") end)
+    end)
     RegisterKeyBind(Key.F6, function()
       ExecuteInGameThread(function() ipc.sendCommand("toggle_ghost") end)
     end)
     RegisterKeyBind(Key.F7, function()
       ExecuteInGameThread(function() ipc.sendCommand("cycle_ghost_mode") end)
-    end)
-    RegisterKeyBind(Key.F8, function()
-      ExecuteInGameThread(function()
-        local pos, name, isGhost = remote.getFirstPeerPos()
-        if isGhost or not pos then
-          ipc.sendCommand("summon_ghost")
-        else
-          local pawn = getLocalPawn()
-          if valid(pawn) then
-            local target = { X = pos.X + 150, Y = pos.Y, Z = pos.Z + 110 }
-            pcall(function() pawn:K2_TeleportTo(target, pawn:K2_GetActorRotation()) end)
-            ipc.log("F8: teleported to peer " .. tostring(name))
-          end
-        end
-      end)
     end)
     RegisterKeyBind(Key.F9, function()
       ExecuteInGameThread(function()
@@ -130,7 +134,7 @@ local function registerHotkeys()
     RegisterKeyBind(Key.F11, function()
       ExecuteInGameThread(function() ipc.sendCommand("revive_party") end)
     end)
-    ipc.log("Hotkeys bound: F6=Toggle Ghost, F7=Ghost Mode, F8=Summon/TP, F9=Status, F10=Combat Assist, F11=Revive Party")
+    ipc.log("Hotkeys bound: F5=Summon/TP, F6=Toggle Ghost, F7=Ghost Mode, F8=Host/Join Overlay, F9=Status, F10=Combat Assist, F11=Revive Party")
   end)
 end
 
@@ -189,6 +193,13 @@ LoopAsync(50, function()
         if dmgMap then sync.processIncomingDamage(pawn, dmgMap) end
         local revMap = ipc.readPeersRevive()
         if revMap then sync.processIncomingRevive(pawn, revMap) end
+        local oseq, oact = ipc.readOverlayCommand()
+        if oseq and oseq ~= lastOverlayCmdSeq then
+          lastOverlayCmdSeq = oseq
+          if oact == "teleport_peer" then
+            teleportToFirstPeer("Overlay")
+          end
+        end
       end
 
       -- 3. Slow periodic tasks (1 Hz)

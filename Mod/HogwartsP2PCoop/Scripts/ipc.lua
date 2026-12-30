@@ -71,6 +71,15 @@ function M.sendCommand(action)
   M.log("cmd -> " .. tostring(action) .. " (seq=" .. cmdSeq .. ", ok=" .. tostring(ok) .. ")")
 end
 
+function M.readOverlayCommand()
+  local text = M.readFile("overlay_cmd.txt")
+  if not text then return nil, nil end
+  local seq = tonumber(text:match("seq=(%d+)"))
+  local action = text:match("action=([^\r\n]+)")
+  if not seq or not action then return nil, nil end
+  return seq, action
+end
+
 -- Returns (meta, peers) on valid read, or (nil, nil) on transient Windows file lock!
 function M.readPeersState()
   local text = M.readFile("peers.state")
