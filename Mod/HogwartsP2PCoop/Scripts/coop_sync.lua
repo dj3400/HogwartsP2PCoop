@@ -538,7 +538,6 @@ function M.ensureWandHooks(pawn)
 
   local targets = {
     { path .. ":OnSpellCasted", "cast" },
-    { path .. ":CastSpell", "cast" },
     { path .. ":CastActiveSpell", "cast" },
     { path .. ":ActivateSpell", "cast" },
     { path .. ":OnSpell_Pressed", "press" },
@@ -553,7 +552,7 @@ function M.ensureWandHooks(pawn)
         local me = nil
         pcall(function() me = self:get():GetAddress() end)
         if not me or me ~= castWandAt then return end
-        if role == "protego" then emitCast("protego", "Protego"); return end
+        if role == "protego" then emitCast("protego", "Protego", nil); return end
         local what = ""
         local stObj = nil
         pcall(function()
@@ -561,11 +560,12 @@ function M.ensureWandHooks(pawn)
           if type(v) == "userdata" then
             stObj = v
             what = spellNameFromObj(v)
-          elseif v ~= nil then
+          elseif type(v) == "string" then
             what = normalizeSpellName(v)
           end
         end)
-        if what == "" or what == "None" or what == "false" or what == "true" then
+        if what == "" or what == "None" or what == "false" or what == "true" or what:match("^%d+$") then
+          what = ""
           pcall(function()
             local st = self:get():GetActiveSpellTool()
             if valid(st) then
@@ -574,7 +574,7 @@ function M.ensureWandHooks(pawn)
             end
           end)
         end
-        if what ~= "" then
+        if what ~= "" and not what:match("^%d+$") then
           emitCast(kindOfCast(what), what, stObj)
         end
       end)

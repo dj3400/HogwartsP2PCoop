@@ -151,6 +151,11 @@ function M.loadAsset(p)
   if LoadAsset then
     pcall(function() o = LoadAsset(p) end)
     if valid(o) then assetCache[p] = o; return o end
+    local pkg = p:gsub("%.[^%.]+$", "")
+    if pkg ~= p then
+      pcall(function() o = LoadAsset(pkg) end)
+      if valid(o) then assetCache[p] = o; return o end
+    end
   end
   assetCache[p] = nil
   return nil

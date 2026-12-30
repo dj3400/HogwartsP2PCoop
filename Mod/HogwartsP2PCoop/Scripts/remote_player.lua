@@ -431,7 +431,7 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
 
       local needsBuild = (not rec)
         or (not valid(rec.head))
-        or (pdata.look_ver > 0 and (rec.lookVer ~= pdata.look_ver or rec.usedFallback) and (now - (rec.lastBuildAt or 0) >= 1))
+        or (pdata.look_ver > 0 and rec.lookVer ~= pdata.look_ver and (now - (rec.lastBuildAt or 0) >= 2))
 
       if needsBuild and (now - (rec and rec.lastBuildAt or 0) >= 1) then
         if not rec then peers[pdata.pid] = { pid = pdata.pid, extras = {}, missTicks = 0 }; rec = peers[pdata.pid] end

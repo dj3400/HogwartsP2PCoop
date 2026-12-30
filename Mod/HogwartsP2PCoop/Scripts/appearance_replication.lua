@@ -35,6 +35,11 @@ function M.loadAsset(p)
   if LoadAsset then
     pcall(function() o = LoadAsset(p) end)
     if valid(o) then assetCache[p] = o; return o end
+    local pkg = p:gsub("%.[^%.]+$", "")
+    if pkg ~= p then
+      pcall(function() o = LoadAsset(pkg) end)
+      if valid(o) then assetCache[p] = o; return o end
+    end
   end
   assetCache[p] = nil
   return nil
@@ -188,12 +193,15 @@ function M.applyCharacterAppearance(rec, pid, pdata, world, fallbackLookText)
   local look = app.parseLook(lookText)
 
   local headMesh = M.loadAsset(look["head.mesh"])
-  if not headMesh and fallbackLookText then
-    local fb = app.parseLook(fallbackLookText)
-    headMesh = M.loadAsset(fb["head.mesh"])
-    if headMesh then
-      look = fb
-      usedFallback = true
+  if not headMesh then
+    ipc.log("peer " .. pid .. ": head asset not loaded (" .. tostring(look["head.mesh"]) .. "), using fallback")
+    if fallbackLookText then
+      local fb = app.parseLook(fallbackLookText)
+      headMesh = M.loadAsset(fb["head.mesh"])
+      if headMesh then
+        look = fb
+        usedFallback = true
+      end
     end
   end
   if not headMesh then return false end
@@ -211,7 +219,8 @@ function M.applyCharacterAppearance(rec, pid, pdata, world, fallbackLookText)
   rec.head = head
   rec.look = look
   rec.usedFallback = usedFallback
-  rec.lookVer = usedFallback and 0 or (pdata.look_ver or 0)
+  -- Record the attempted look_ver even on fallback so we NEVER infinite-loop rebuilding every second!
+  rec.lookVer = pdata.look_ver or 0
   rec.name = pdata.name
   rec.is_ghost = pdata.is_ghost
   rec.pos = { X = spawnLoc.X, Y = spawnLoc.Y, Z = spawnLoc.Z }

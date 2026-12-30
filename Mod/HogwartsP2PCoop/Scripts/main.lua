@@ -203,11 +203,12 @@ if not ipc.isOverlayAlive() then
 end
 
 local tickPending = false
+local lastTickErr = nil
 LoopAsync(33, function()
   if tickPending then return false end
   tickPending = true
   ExecuteInGameThread(function()
-    pcall(function()
+    local okTick, errTick = pcall(function()
       tickCount = tickCount + 1
       local pawn = getLocalPawn()
       local worldReady = isInWorld(pawn)
@@ -290,6 +291,10 @@ LoopAsync(33, function()
         writeModStatus(state)
       end
     end)
+    if not okTick and tostring(errTick) ~= lastTickErr then
+      lastTickErr = tostring(errTick)
+      ipc.log("TICK ERROR: " .. lastTickErr)
+    end
     tickPending = false
   end)
   return false
