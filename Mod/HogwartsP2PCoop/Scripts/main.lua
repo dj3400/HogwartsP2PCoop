@@ -47,6 +47,19 @@ local lastMeta = nil
 local lastOverlayCmdSeq = 0
 local tickCount = 0
 
+local function trimLine(s)
+  if not s then return nil end
+  local t = tostring(s):gsub("^%s+", ""):gsub("%s+$", "")
+  return t ~= "" and t or nil
+end
+
+local function fileExists(p)
+  if not p then return false end
+  local f = io.open(p, "r")
+  if f then f:close(); return true end
+  return false
+end
+
 local function getOverlayScriptPath()
   local ok, info = pcall(debug.getinfo, 1, "S")
   if ok and info and info.source then
@@ -54,21 +67,29 @@ local function getOverlayScriptPath()
     local modDir = src:match("^(.*)\\Scripts\\[^\\]+$")
     if modDir then
       local p = modDir .. "\\Network\\overlay.py"
-      local f = io.open(p, "r")
-      if f then f:close(); return p end
+      if fileExists(p) then return p end
     end
   end
+  local saved = trimLine(ipc.readFile("overlay_path.txt"))
+  if fileExists(saved) then return saved end
   return nil
+end
+
+local function getPythonwExe()
+  local saved = trimLine(ipc.readFile("pythonw_path.txt"))
+  if fileExists(saved) then return '"' .. saved .. '"' end
+  return "pythonw"
 end
 
 local function launchOverlayProcess(hidden)
   local scriptPath = getOverlayScriptPath()
   if not scriptPath then
-    ipc.log("Overlay script Network\\overlay.py not found next to Scripts\\")
+    ipc.log("Overlay script Network\\overlay.py not found (checked Scripts\\..\\Network and overlay_path.txt)")
     return false
   end
+  local pyw = getPythonwExe()
   local flags = hidden and "--hidden --watch-game" or "--watch-game"
-  local cmd = 'start "" pythonw "' .. scriptPath .. '" ' .. flags
+  local cmd = 'start "" ' .. pyw .. ' "' .. scriptPath .. '" ' .. flags
   ipc.log("Launching in-game F8 overlay: " .. cmd)
   pcall(os.execute, cmd)
   return true

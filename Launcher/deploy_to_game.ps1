@@ -44,6 +44,8 @@ if (-not (Test-Path $IniBak)) {
 $iniText = Get-Content -Raw -LiteralPath $IniBak
 $iniText = [regex]::Replace($iniText, '(?m)^ModsFolderPath\s*=.*$', 'ModsFolderPath =')
 $iniText = [regex]::Replace($iniText, '(?m)^EnableHotReloadSystem\s*=.*$', 'EnableHotReloadSystem = 0')
+$iniText = [regex]::Replace($iniText, '(?m)^MajorVersion\s*=.*$', 'MajorVersion = 4')
+$iniText = [regex]::Replace($iniText, '(?m)^MinorVersion\s*=.*$', 'MinorVersion = 27')
 Set-Content -LiteralPath $IniPath -Value $iniText -NoNewline
 
 # Activate UE4SS proxy DLL in Win64 (keeping dwmapi.dll.melty-off intact)

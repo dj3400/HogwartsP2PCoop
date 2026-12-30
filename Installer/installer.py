@@ -310,14 +310,30 @@ def install_mod(
                 ini_text = ini_path.read_text(encoding="utf-8", errors="replace")
                 ini_text = re.sub(r"(?m)^ModsFolderPath\s*=.*$", "ModsFolderPath =", ini_text)
                 ini_text = re.sub(r"(?m)^EnableHotReloadSystem\s*=.*$", "EnableHotReloadSystem = 0", ini_text)
+                # Required for Hogwarts Legacy (UE 4.27) so UE4SS 3.0.1 does not fail PS EngineVersion scan!
+                ini_text = re.sub(r"(?m)^MajorVersion\s*=.*$", "MajorVersion = 4", ini_text)
+                ini_text = re.sub(r"(?m)^MinorVersion\s*=.*$", "MinorVersion = 27", ini_text)
                 ini_path.write_text(ini_text, encoding="utf-8")
-                emit("  Verified UE4SS-settings.ini (default Win64\\Mods folder)")
+                emit("  Configured UE4SS-settings.ini (EngineVersion = 4.27, default Win64\\Mods)")
 
             dwm_off = win64 / "dwmapi.dll.melty-off"
             dwm_on = win64 / "dwmapi.dll"
             if dwm_off.exists() and not dwm_on.exists():
                 shutil.copy2(dwm_off, dwm_on)
                 emit("  Activated UE4SS proxy DLL (dwmapi.dll)")
+
+        # Record exact overlay.py and pythonw.exe paths in IPC dir so UE4SS main.lua can always launch it cleanly
+        ipc_dir = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / MOD_FOLDER_NAME
+        ipc_dir.mkdir(parents=True, exist_ok=True)
+        overlay_py = dest_win64 / "Network" / "overlay.py"
+        if overlay_py.exists():
+            (ipc_dir / "overlay_path.txt").write_text(str(overlay_py) + "\n", encoding="utf-8")
+        py_exe = Path(sys.executable)
+        pyw_exe = py_exe.with_name("pythonw.exe")
+        if pyw_exe.exists():
+            (ipc_dir / "pythonw_path.txt").write_text(str(pyw_exe) + "\n", encoding="utf-8")
+        elif py_exe.exists():
+            (ipc_dir / "pythonw_path.txt").write_text(str(py_exe) + "\n", encoding="utf-8")
 
         if configure_firewall:
             ok_fw, fw_msg = add_windows_firewall_rules(27777, 27778)
