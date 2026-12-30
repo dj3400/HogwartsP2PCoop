@@ -109,17 +109,19 @@ local function matParams(m, pre, lines)
   local v, s, t = paramsOf(m)
   local n = 0
   for _, e in ipairs(v) do
-    if pv[e[1]] ~= e[2] then
+    local pname = e[1]
+    if not (pname:find("SkinFX", 1, true) or pname:find("Hotspot", 1, true)) and pv[pname] ~= e[2] then
       n = n + 1
-      lines[#lines + 1] = pre .. "v." .. n .. "=" .. e[1] .. "|" .. e[2]
+      lines[#lines + 1] = pre .. "v." .. n .. "=" .. pname .. "|" .. e[2]
     end
   end
   n = 0
   for _, e in ipairs(s) do
-    -- Skip rapidly-changing facial animation morph scalars (lowercase names like eye_blink_l)
-    if not (e[1]:match("^[a-z_]+$") or e[1] == "O") and ps[e[1]] ~= e[2] then
+    local pname = e[1]
+    -- Skip rapidly-changing facial morphs and transient SkinFX effect scalars
+    if not (pname:match("^[a-z_]+$") or pname == "O" or pname:find("SkinFX", 1, true) or pname:find("Hotspot", 1, true)) and ps[pname] ~= e[2] then
       n = n + 1
-      lines[#lines + 1] = pre .. "s." .. n .. "=" .. e[1] .. "|" .. e[2]
+      lines[#lines + 1] = pre .. "s." .. n .. "=" .. pname .. "|" .. e[2]
     end
   end
   n = 0
@@ -243,6 +245,10 @@ function M.readLook(pawn)
   end
 
   local seenComps = {}
+  local headAddr = nil
+  pcall(function() headAddr = head:GetAddress() end)
+  if headAddr then seenComps[headAddr] = true end
+
   local function walkChildren(parentComp, depth)
     if depth > 3 then return end
     for _, c in ipairs(childrenOf(parentComp)) do

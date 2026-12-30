@@ -29,6 +29,11 @@ local function loadAsset(p)
   o = nil
   pcall(function() o = StaticFindObject(p) end)
   if valid(o) then assetCache[p] = o; return o end
+  -- Load unloaded face, hair, clothing, and texture assets from disk so remote players look exact!
+  if LoadAsset then
+    pcall(function() o = LoadAsset(p) end)
+    if valid(o) then assetCache[p] = o; return o end
+  end
   assetCache[p] = nil
   return nil
 end
@@ -545,7 +550,9 @@ local function buildPeer(pid, pdata, world, fallbackLookText)
   peers[pid] = rec
   clearPeer(rec)
 
-  local lookText = ipc.readPeerLook(pid) or fallbackLookText
+  local peerLookText = ipc.readPeerLook(pid)
+  local usedFallback = (peerLookText == nil)
+  local lookText = peerLookText or fallbackLookText
   local look = app.parseLook(lookText)
   local smaClass = getSmaClass()
   if not valid(smaClass) then return false end
@@ -554,7 +561,10 @@ local function buildPeer(pid, pdata, world, fallbackLookText)
   if not headMesh and fallbackLookText then
     local fb = app.parseLook(fallbackLookText)
     headMesh = loadAsset(fb["head.mesh"])
-    if headMesh then look = fb end
+    if headMesh then
+      look = fb
+      usedFallback = true
+    end
   end
   if not headMesh then return false end
 
@@ -569,7 +579,8 @@ local function buildPeer(pid, pdata, world, fallbackLookText)
 
   rec.head = head
   rec.look = look
-  rec.lookVer = pdata.look_ver or 0
+  rec.usedFallback = usedFallback
+  rec.lookVer = usedFallback and 0 or (pdata.look_ver or 0)
   rec.name = pdata.name
   rec.is_ghost = pdata.is_ghost
   rec.pos = { X = spawnLoc.X, Y = spawnLoc.Y, Z = spawnLoc.Z }
@@ -656,9 +667,9 @@ end
   rec.piecesTotal = n
   rec.ready = isShown(head) and (spawned > 0 or n == 0)
   ipc.log(string.format(
-    "peer %d (%s%s): BUILT ready=%s head=%s pieces=%d/%d pos=(%.0f,%.0f,%.0f)",
+    "peer %d (%s%s): BUILT ready=%s fallback=%s head=%s pieces=%d/%d pos=(%.0f,%.0f,%.0f)",
     pid, tostring(rec.name), rec.is_ghost and ", GHOST" or "",
-    tostring(rec.ready), tostring(isShown(head)), shownCount, n, spawnLoc.X, spawnLoc.Y, spawnLoc.Z
+    tostring(rec.ready), tostring(rec.usedFallback == true), tostring(isShown(head)), shownCount, n, spawnLoc.X, spawnLoc.Y, spawnLoc.Z
   ))
   return rec.ready
 end
@@ -684,7 +695,7 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
 
       local needsBuild = (not rec)
         or (not valid(rec.head))
-        or (pdata.look_ver > 0 and rec.lookVer ~= pdata.look_ver and (now - (rec.lastBuildAt or 0) >= 1))
+        or (pdata.look_ver > 0 and (rec.lookVer ~= pdata.look_ver or rec.usedFallback) and (now - (rec.lastBuildAt or 0) >= 1))
 
       if needsBuild and (now - (rec and rec.lastBuildAt or 0) >= 1) then
         if not rec then peers[pdata.pid] = { pid = pdata.pid, extras = {}, missTicks = 0 }; rec = peers[pdata.pid] end
