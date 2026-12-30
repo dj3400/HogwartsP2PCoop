@@ -80,6 +80,27 @@ function M.readOverlayCommand()
   return seq, action
 end
 
+function M.isOverlayAlive()
+  local text = M.readFile("overlay_heartbeat.txt")
+  if not text then return false end
+  local ts = tonumber(text:match("ts=(%d+)"))
+  if not ts then return false end
+  return (os.time() - ts) <= 6
+end
+
+local toggleSeq = 0
+function M.sendOverlayToggle(action)
+  toggleSeq = toggleSeq + 1
+  local cur = M.readFile("overlay_toggle.txt")
+  if cur then
+    local existing = tonumber(cur:match("seq=(%d+)"))
+    if existing and existing >= toggleSeq then
+      toggleSeq = existing + 1
+    end
+  end
+  M.writeAtomic("overlay_toggle.txt", "seq=" .. toggleSeq .. "\naction=" .. tostring(action or "toggle") .. "\n")
+end
+
 -- Returns (meta, peers) on valid read, or (nil, nil) on transient Windows file lock!
 function M.readPeersState()
   local text = M.readFile("peers.state")

@@ -541,6 +541,7 @@ class P2PDaemon:
             try:
                 ds = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 ds.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ds.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                 ds.bind(("0.0.0.0", DISCOVERY_PORT))
                 ds.setblocking(False)
                 self.disc_sock = ds
@@ -1043,9 +1044,26 @@ class P2PDaemon:
                 break
             except OSError:
                 break
+            if raw.startswith(b"HLP2P_DISCOVER"):
+                if self.role == "host":
+                    reply = json.dumps(
+                        {"t": "discover_reply", "name": self.player_name, "port": self.port, "players": len(self.peers) + 1, "max": MAX_PLAYERS}
+                    ).encode("utf-8")
+                    try:
+                        self.sock.sendto(reply, addr)
+                    except OSError:
+                        pass
+                continue
             try:
                 msg = json.loads(raw.decode("utf-8"))
             except Exception:
+                continue
+            if msg.get("t") == "discover":
+                if self.role == "host":
+                    self._send_to(
+                        {"t": "discover_reply", "name": self.player_name, "port": self.port, "players": len(self.peers) + 1, "max": MAX_PLAYERS},
+                        addr,
+                    )
                 continue
             self._handle_packet(msg, addr)
 
@@ -1125,23 +1143,104 @@ class P2PDaemon:
                 pass
 
 
-def discover_lan_hosts(timeout: float = 2.0) -> List[Dict[str, Any]]:
+def get_local_ipv4_addresses() -> List[str]:
+    """Return all non-loopback, non-link-local IPv4 addresses on this machine."""
+    found: List[str] = []
+    primary = get_lan_ip()
+    if primary and not primary.startswith("127.") and not primary.startswith("169.254."):
+        found.append(primary)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in found:
+                found.append(ip)
+    except OSError:
+        pass
+    return found
+
+
+def discover_lan_hosts(
+    timeout: float = 1.8,
+    port: int = DEFAULT_PORT,
+    extra_hosts: Optional[List[str]] = None,
+    subnet_scan: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Discover open HogwartsP2PCoop hosts using:
+      1. Multi-interface UDP broadcast (255.255.255.255 + each local /24 broadcast) on DISCOVERY_PORT and game port
+      2. Fast unicast /24 subnet sweep on game port (works even when routers/Windows block broadcast)
+      3. Direct unicast probes to localhost and any extra_hosts (e.g. last-used or Tailscale IP)
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.settimeout(0.25)
+    sock.settimeout(0.15)
     found: List[Dict[str, Any]] = []
     seen = set()
+    probe = b"HLP2P_DISCOVER"
+    t_start = time.monotonic()
+
+    def _safe_send(target_ip: str, target_port: int) -> None:
+        try:
+            sock.sendto(probe, (target_ip, target_port))
+        except OSError:
+            pass
+
     try:
-        sock.sendto(b"HLP2P_DISCOVER", ("255.255.255.255", DISCOVERY_PORT))
+        # 1. Global broadcast on both discovery port and main game port
+        _safe_send("255.255.255.255", DISCOVERY_PORT)
+        _safe_send("255.255.255.255", port)
+
+        # 2. Localhost + extra known hosts (e.g. saved Tailscale/LAN IP)
+        _safe_send("127.0.0.1", DISCOVERY_PORT)
+        _safe_send("127.0.0.1", port)
+        for raw_h in extra_hosts or []:
+            h = raw_h.strip()
+            if not h:
+                continue
+            if ":" in h:
+                hip, hport_s = h.rsplit(":", 1)
+                try:
+                    hport = int(hport_s)
+                except ValueError:
+                    hport = port
+            else:
+                hip, hport = h, port
+            _safe_send(hip, hport)
+            _safe_send(hip, DISCOVERY_PORT)
+
+        # 3. Per-interface /24 broadcast + fast unicast sweep for private LANs
+        local_ips = get_local_ipv4_addresses()
+        swept_prefixes = set()
+        for ip in local_ips:
+            parts = ip.split(".")
+            if len(parts) != 4:
+                continue
+            prefix = ".".join(parts[:3])
+            if prefix in swept_prefixes:
+                continue
+            swept_prefixes.add(prefix)
+            _safe_send(f"{prefix}.255", DISCOVERY_PORT)
+            _safe_send(f"{prefix}.255", port)
+            # Unicast /24 sweep on private LANs (192.168.x.x / 10.x.x.x / 172.16-31.x.x)
+            if subnet_scan and (
+                ip.startswith("192.168.") or ip.startswith("10.") or (ip.startswith("172.") and 16 <= int(parts[1]) <= 31)
+            ):
+                for host_octet in range(1, 255):
+                    _safe_send(f"{prefix}.{host_octet}", port)
+
+        # 4. Collect replies
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                raw, addr = sock.recvfrom(1024)
+                raw, addr = sock.recvfrom(2048)
                 info = json.loads(raw.decode("utf-8"))
-                key = (addr[0], int(info.get("port", DEFAULT_PORT)))
+                if "name" not in info or "port" not in info:
+                    continue
+                key = (addr[0], int(info.get("port", port)))
                 if key not in seen:
                     seen.add(key)
                     info["ip"] = addr[0]
+                    info["rtt_ms"] = round((time.monotonic() - t_start) * 1000.0, 0)
                     found.append(info)
             except socket.timeout:
                 continue

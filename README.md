@@ -38,10 +38,11 @@ Double-click **`Install_HogwartsP2PCoop.bat`** in the repo folder:
 *(PowerShell alternative: `Launcher\deploy_to_game.ps1`)*
 
 ### Play with Friends (2–4 Players — Ghost OFF)
-**Option A — F8 Overlay (Recommended):**
-1. Run `start_overlay.bat` (starts the always-on-top overlay; press **`F8`** anytime in-game to show or hide it).
-2. Click **Host Room** to start hosting and copy your LAN or Tailscale IP, or switch to **Join Room** to scan LAN or enter the Host's IP.
-3. Click **Launch Game** (or launch *Hogwarts Legacy* via Steam) and load your saves—friends appear in each other's worlds in real time.
+**Option A — In-Game F8 Overlay (Recommended):**
+1. Launch *Hogwarts Legacy* normally from Steam (the mod automatically starts the F8 overlay hidden in the background).
+2. Press **`F8`** in-game to pop up the overlay.
+3. **Host:** Click **Start Hosting** in the **HOST** tab (and click **Allow Firewall (UDP)** once if Windows Firewall asks).
+4. **Friends (up to 3):** Open the **SCAN SESSIONS** tab to auto-find your host on LAN and click **Join**, or enter the Host IP in the **JOIN** tab.
 
 **Option B — Command-Line Launchers:**
 1. **Host (Player 1):** Run `start_host.bat` (starts UDP host on port `27777` and displays your LAN IP).

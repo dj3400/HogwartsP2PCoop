@@ -14,6 +14,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import re
 import shutil
@@ -235,10 +236,31 @@ def create_desktop_shortcut(target_bat: Path, shortcut_name: str = "Hogwarts P2P
         return False, str(exc)
 
 
+def add_windows_firewall_rules(port: int = 27777, discovery_port: int = 27778) -> Tuple[bool, str]:
+    """Allow inbound UDP game & discovery ports in Windows Firewall (prompts UAC once)."""
+    if sys.platform != "win32":
+        return False, "Windows Firewall rules only apply on Windows."
+    cmd = (
+        f'netsh advfirewall firewall delete rule name="HogwartsP2PCoop UDP {port}" >nul 2>&1 & '
+        f'netsh advfirewall firewall add rule name="HogwartsP2PCoop UDP {port}" '
+        f'dir=in action=allow protocol=UDP localport={port} profile=any & '
+        f'netsh advfirewall firewall delete rule name="HogwartsP2PCoop Discovery {discovery_port}" >nul 2>&1 & '
+        f'netsh advfirewall firewall add rule name="HogwartsP2PCoop Discovery {discovery_port}" '
+        f'dir=in action=allow protocol=UDP localport={discovery_port} profile=any'
+    )
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmd}", None, 0)
+        if rc > 32:
+            return True, f"Added Windows Firewall rules for UDP {port} & {discovery_port}."
+        return False, "Windows Firewall prompt was cancelled."
+    except Exception as exc:
+        return False, f"Firewall setup failed: {exc}"
+
+
 def install_mod(
     src_root: Path,
     game_dir: Path,
-    make_shortcut: bool = True,
+    configure_firewall: bool = True,
     configure_ue4ss: bool = True,
     log: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, str, Optional[Path]]:
@@ -297,15 +319,12 @@ def install_mod(
                 shutil.copy2(dwm_off, dwm_on)
                 emit("  Activated UE4SS proxy DLL (dwmapi.dll)")
 
-        overlay_bat = dest_win64 / "start_overlay.bat"
-        if make_shortcut and overlay_bat.exists():
-            ok_sc, sc_info = create_desktop_shortcut(overlay_bat)
-            if ok_sc:
-                emit(f"  Created Desktop shortcut: {sc_info}")
-            else:
-                emit(f"  Note: Could not create Desktop shortcut ({sc_info})")
+        if configure_firewall:
+            ok_fw, fw_msg = add_windows_firewall_rules(27777, 27778)
+            emit(f"  Firewall: {fw_msg}")
 
-        emit("Installation complete!")
+        overlay_bat = dest_win64 / "start_overlay.bat"
+        emit("Installation complete! Launch Hogwarts Legacy and press F8 in-game.")
         return True, f"HogwartsP2PCoop installed successfully to {dest_win64}", overlay_bat
     except Exception as exc:
         emit(f"ERROR: {exc}")
@@ -330,17 +349,17 @@ def uninstall_mod(game_dir: Path, log: Optional[Callable[[str], None]] = None) -
             removed_any = True
 
     if sys.platform == "win32":
-        desktop_lnk = (
-            Path(os.environ.get("USERPROFILE", str(Path.home())))
-            / "Desktop"
-            / "Hogwarts P2P Co-op (F8 Overlay).lnk"
-        )
-        if desktop_lnk.exists():
-            try:
+        try:
+            desktop_lnk = (
+                Path(os.environ.get("USERPROFILE", str(Path.home())))
+                / "Desktop"
+                / "Hogwarts P2P Co-op (F8 Overlay).lnk"
+            )
+            if desktop_lnk.exists():
                 desktop_lnk.unlink()
                 emit(f"Removed Desktop shortcut: {desktop_lnk}")
-            except OSError:
-                pass
+        except OSError:
+            pass
 
     if removed_any:
         return True, "HogwartsP2PCoop was uninstalled cleanly."
@@ -370,7 +389,7 @@ class InstallerApp:
         default_dir = str(detected) if detected else r"C:\Program Files (x86)\Steam\steamapps\common\Hogwarts Legacy"
 
         self.var_game_dir = tk.StringVar(value=default_dir)
-        self.var_shortcut = tk.BooleanVar(value=True)
+        self.var_firewall = tk.BooleanVar(value=True)
         self.var_ue4ss_cfg = tk.BooleanVar(value=True)
 
         self._build_ui()
@@ -477,8 +496,8 @@ class InstallerApp:
 
         tk.Checkbutton(
             opts_box,
-            text="Create Desktop shortcut for F8 Host/Join Overlay",
-            variable=self.var_shortcut,
+            text="Allow UDP ports 27777 & 27778 in Windows Firewall (required for LAN Co-op)",
+            variable=self.var_firewall,
             bg=COLORS["bg"],
             fg=COLORS["text"],
             activebackground=COLORS["bg"],
@@ -552,32 +571,17 @@ class InstallerApp:
         )
         self.txt_log.pack(fill="both", expand=True)
 
-        # Bottom Row (Launch Overlay after install)
+        # Bottom Row
         bottom = tk.Frame(outer, bg=COLORS["bg"])
         bottom.pack(fill="x")
 
         tk.Label(
             bottom,
-            text="Save-safe: never modifies Hogwarts Legacy save files.",
+            text="Save-safe. After installing, launch Hogwarts Legacy and press F8 in-game.",
             fg=COLORS["muted"],
             bg=COLORS["bg"],
             font=("Segoe UI", 8),
         ).pack(side="left")
-
-        self.btn_launch_overlay = tk.Button(
-            bottom,
-            text="Launch F8 Overlay",
-            command=self._on_launch_overlay,
-            bg=COLORS["green"],
-            fg=COLORS["bg"],
-            activebackground="#52d99d",
-            activeforeground=COLORS["bg"],
-            bd=0,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            padx=12,
-            pady=5,
-        )
 
     def _log(self, msg: str) -> None:
         self.txt_log.config(state="normal")
@@ -620,15 +624,10 @@ class InstallerApp:
             self.lbl_mod_check.config(text="● HogwartsP2PCoop is installed (click to Update / Reinstall)", fg=COLORS["blue"])
             self.btn_install.config(text="Update / Reinstall Mod")
             self.btn_uninstall.config(state="normal")
-            bat = info["win64"] / "Mods" / MOD_FOLDER_NAME / "start_overlay.bat"
-            if bat.exists():
-                self.installed_overlay_bat = bat
-                self.btn_launch_overlay.pack(side="right")
         else:
             self.lbl_mod_check.config(text="○ HogwartsP2PCoop not installed yet", fg=COLORS["muted"])
             self.btn_install.config(text="Install Mod")
             self.btn_uninstall.config(state="disabled")
-            self.btn_launch_overlay.pack_forget()
 
     def _on_install(self) -> None:
         game_dir = Path(self.var_game_dir.get().strip())
@@ -636,21 +635,18 @@ class InstallerApp:
         self.txt_log.delete("1.0", "end")
         self.txt_log.config(state="disabled")
 
-        ok, summary, overlay_bat = install_mod(
+        ok, summary, _ = install_mod(
             src_root=self.src_root,
             game_dir=game_dir,
-            make_shortcut=self.var_shortcut.get(),
+            configure_firewall=self.var_firewall.get(),
             configure_ue4ss=self.var_ue4ss_cfg.get(),
             log=self._log,
         )
         self._refresh_status()
         if ok:
-            self.installed_overlay_bat = overlay_bat
-            if overlay_bat and overlay_bat.exists():
-                self.btn_launch_overlay.pack(side="right")
             messagebox.showinfo(
                 "Install Complete",
-                f"{summary}\n\nNext step: Click 'Launch F8 Overlay' (or use the Desktop shortcut) and press F8 in-game to Host or Join!",
+                f"{summary}\n\nNext step: Launch Hogwarts Legacy normally from Steam and press F8 in-game to Host, Join, or Scan Sessions!",
             )
         else:
             messagebox.showerror("Install Failed", summary)
@@ -680,7 +676,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="HogwartsP2PCoop One-Click Installer")
     parser.add_argument("--silent", action="store_true", help="Install headlessly into auto-detected or --game-dir path")
     parser.add_argument("--game-dir", type=Path, default=None, help="Target Hogwarts Legacy installation directory")
-    parser.add_argument("--no-shortcut", action="store_true", help="Skip creating Desktop shortcut")
+    parser.add_argument("--no-firewall", action="store_true", help="Skip Windows Firewall rule setup")
     args = parser.parse_args(argv)
 
     src_root = find_source_root()
@@ -689,7 +685,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not target:
             print("Could not auto-detect Hogwarts Legacy. Pass --game-dir <path>.", file=sys.stderr)
             return 1
-        ok, summary, _ = install_mod(src_root, target, make_shortcut=not args.no_shortcut, log=print)
+        ok, summary, _ = install_mod(src_root, target, configure_firewall=not args.no_firewall, log=print)
         print(summary)
         return 0 if ok else 1
 

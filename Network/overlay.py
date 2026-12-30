@@ -1,10 +1,10 @@
 r"""
-HogwartsP2PCoop - F8 In-Game Host & Join Overlay
-================================================
+HogwartsP2PCoop - F8 In-Game Host, Join & Scan Sessions Overlay
+===============================================================
 Zero external dependencies (Python 3.10+ standard library: tkinter + ctypes + p2p_daemon).
 
-Press F8 at any time (including over Hogwarts Legacy in Windowed Fullscreen / Borderless)
-to toggle the overlay, Host a 1-4 player P2P room, scan LAN, or Join a friend's room.
+Auto-launched in the background by UE4SS (Mod\HogwartsP2PCoop\Scripts\main.lua) when
+Hogwarts Legacy starts. Press F8 in-game at any time to pop up or hide the overlay.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -28,12 +29,14 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from p2p_daemon import (  # noqa: E402
     DEFAULT_PORT,
+    DISCOVERY_PORT,
     MAX_PLAYERS,
     P2PDaemon,
     atomic_write,
     default_ipc_dir,
     discover_lan_hosts,
     get_lan_ip,
+    get_local_ipv4_addresses,
 )
 
 VK_F8 = 0x77
@@ -41,8 +44,9 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_SHOWWINDOW = 0x0040
 HWND_TOPMOST = -1
+ERROR_ALREADY_EXISTS = 183
+MUTEX_NAME = "Global\\HogwartsP2PCoopOverlayMutex"
 
-# Hogwarts-inspired dark palette
 COLORS = {
     "bg": "#11131a",
     "panel": "#181c26",
@@ -50,7 +54,6 @@ COLORS = {
     "border": "#2d3448",
     "gold": "#d4af37",
     "gold_hover": "#e5c158",
-    "gold_dim": "#8c7426",
     "text": "#ede8dc",
     "muted": "#9aa3b5",
     "green": "#3ecf8e",
@@ -68,15 +71,13 @@ def get_tailscale_ip() -> Optional[str]:
     """Return a Tailscale IPv4 address (100.64.0.0/10) if present on this machine."""
     try:
         cgnat = ipaddress.ip_network("100.64.0.0/10")
-        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-        for info in infos:
-            ip_str = info[4][0]
+        for ip_str in get_local_ipv4_addresses():
             try:
                 if ipaddress.ip_address(ip_str) in cgnat:
                     return ip_str
             except ValueError:
                 continue
-    except OSError:
+    except Exception:
         pass
     return None
 
@@ -99,6 +100,57 @@ def parse_host_target(raw: str, default_port: int = DEFAULT_PORT) -> Tuple[str, 
             raise ValueError("Port must be between 1 and 65535.")
         return host, port
     return text, default_port
+
+
+def add_windows_firewall_rules(port: int = DEFAULT_PORT) -> Tuple[bool, str]:
+    """Request UAC elevation to allow inbound UDP game & discovery ports in Windows Firewall."""
+    if sys.platform != "win32":
+        return False, "Windows Firewall rules only apply on Windows."
+    cmd = (
+        f'netsh advfirewall firewall delete rule name="HogwartsP2PCoop UDP {port}" >nul 2>&1 & '
+        f'netsh advfirewall firewall add rule name="HogwartsP2PCoop UDP {port}" '
+        f'dir=in action=allow protocol=UDP localport={port} profile=any & '
+        f'netsh advfirewall firewall delete rule name="HogwartsP2PCoop Discovery {DISCOVERY_PORT}" >nul 2>&1 & '
+        f'netsh advfirewall firewall add rule name="HogwartsP2PCoop Discovery {DISCOVERY_PORT}" '
+        f'dir=in action=allow protocol=UDP localport={DISCOVERY_PORT} profile=any'
+    )
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f"/c {cmd}", None, 0)
+        if rc > 32:
+            return True, f"Requested firewall rules for UDP {port} & {DISCOVERY_PORT}."
+        return False, "Firewall prompt was cancelled or blocked."
+    except Exception as exc:
+        return False, f"Firewall setup failed: {exc}"
+
+
+def is_hogwarts_running() -> bool:
+    """Return True if HogwartsLegacy.exe is currently running on Windows."""
+    if sys.platform != "win32":
+        return True
+    try:
+        res = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq HogwartsLegacy.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return "HogwartsLegacy.exe" in (res.stdout or "")
+    except Exception:
+        return True
+
+
+def focus_hogwarts_window() -> None:
+    """Best-effort return keyboard focus to Hogwarts Legacy after hiding the overlay."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, "Hogwarts Legacy  ") or user32.FindWindowW("UnrealWindow", None)
+        if hwnd:
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
 
 
 class SessionManager:
@@ -129,7 +181,7 @@ class SessionManager:
             f"#daemon role=offline pid=-1 port={DEFAULT_PORT} ghost=0 ghost_mode=off combat=0 time={now_ts}\n",
         )
         status = {
-            "version": "0.5",
+            "version": "0.6",
             "role": "offline",
             "port": DEFAULT_PORT,
             "local_peer_id": None,
@@ -333,16 +385,29 @@ class GlobalF8Watcher:
 
 
 class OverlayApp:
-    """Frameless, always-on-top F8 Host/Join overlay window for Hogwarts Legacy."""
+    """Frameless, always-on-top F8 Host / Join / Scan Sessions overlay for Hogwarts Legacy."""
 
-    WIDTH = 410
-    HEIGHT = 530
+    WIDTH = 440
+    HEIGHT = 560
 
-    def __init__(self, start_hidden: bool = False, ipc_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        start_hidden: bool = False,
+        watch_game: bool = False,
+        ipc_dir: Optional[Path] = None,
+    ) -> None:
         self.manager = SessionManager(ipc_dir=ipc_dir)
         self.config_path = self.manager.ipc_dir / "overlay_config.json"
+        self.toggle_path = self.manager.ipc_dir / "overlay_toggle.txt"
+        self.heartbeat_path = self.manager.ipc_dir / "overlay_heartbeat.txt"
         self.config = self._load_config()
         self.f8_watcher = GlobalF8Watcher()
+        self.watch_game = watch_game
+        self._saw_game_running = False
+        self._last_toggle_ts = 0.0
+        self._last_toggle_seq = self._read_toggle_seq()
+        self._last_heartbeat = 0.0
+        self._last_game_check = 0.0
 
         self.root = tk.Tk()
         self.root.title("HogwartsP2PCoop Overlay (F8)")
@@ -373,6 +438,7 @@ class OverlayApp:
         else:
             self._enforce_topmost()
 
+        self._write_heartbeat()
         self._poll_hotkey()
         self._refresh_ui()
 
@@ -394,6 +460,40 @@ class OverlayApp:
         }
         try:
             atomic_write(self.config_path, json.dumps(data, indent=2) + "\n")
+        except Exception:
+            pass
+
+    def _read_toggle_seq(self) -> int:
+        if not self.toggle_path.exists():
+            return 0
+        try:
+            text = self.toggle_path.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                if line.startswith("seq="):
+                    return int(line.split("=", 1)[1].strip())
+        except Exception:
+            pass
+        return 0
+
+    def _read_toggle_request(self) -> Tuple[int, str]:
+        if not self.toggle_path.exists():
+            return 0, ""
+        try:
+            text = self.toggle_path.read_text(encoding="utf-8", errors="replace")
+            seq = 0
+            action = "toggle"
+            for line in text.splitlines():
+                if line.startswith("seq="):
+                    seq = int(line.split("=", 1)[1].strip())
+                elif line.startswith("action="):
+                    action = line.split("=", 1)[1].strip()
+            return seq, action
+        except Exception:
+            return 0, ""
+
+    def _write_heartbeat(self) -> None:
+        try:
+            atomic_write(self.heartbeat_path, f"ts={int(time.time())}\npid={os.getpid()}\n")
         except Exception:
             pass
 
@@ -421,11 +521,11 @@ class OverlayApp:
         self.root.lift()
         if sys.platform == "win32":
             try:
+                user32 = ctypes.windll.user32
                 hwnd = self.root.winfo_id()
-                parent = ctypes.windll.user32.GetParent(hwnd) or hwnd
-                ctypes.windll.user32.SetWindowPos(
-                    parent, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
-                )
+                parent = user32.GetParent(hwnd) or hwnd
+                user32.SetWindowPos(parent, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetForegroundWindow(parent)
             except Exception:
                 pass
 
@@ -451,16 +551,15 @@ class OverlayApp:
         title_lbl.bind("<ButtonPress-1>", self._start_drag)
         title_lbl.bind("<B1-Motion>", self._on_drag)
 
-        f8_pill = tk.Label(
+        tk.Label(
             header,
             text=" F8 ",
             fg=COLORS["bg"],
             bg=COLORS["gold"],
             font=("Segoe UI", 8, "bold"),
-        )
-        f8_pill.pack(side="left", padx=(8, 0))
+        ).pack(side="left", padx=(8, 0))
 
-        btn_quit = tk.Button(
+        tk.Button(
             header,
             text="✕",
             command=self.quit_app,
@@ -472,10 +571,9 @@ class OverlayApp:
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
             padx=6,
-        )
-        btn_quit.pack(side="right")
+        ).pack(side="right")
 
-        btn_hide = tk.Button(
+        tk.Button(
             header,
             text="Hide",
             command=self.hide_overlay,
@@ -488,11 +586,17 @@ class OverlayApp:
             cursor="hand2",
             padx=8,
             pady=2,
-        )
-        btn_hide.pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 6))
 
         # --- Status Strip ---
-        status_bar = tk.Frame(outer, bg=COLORS["panel"], padx=10, pady=7, highlightbackground=COLORS["border"], highlightthickness=1)
+        status_bar = tk.Frame(
+            outer,
+            bg=COLORS["panel"],
+            padx=10,
+            pady=7,
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
         status_bar.pack(fill="x", pady=(0, 10))
 
         self.lbl_net_status = tk.Label(
@@ -515,15 +619,32 @@ class OverlayApp:
         )
         self.lbl_game_status.pack(side="right")
 
-        # --- Wizard Profile Row ---
+        # --- Wizard Profile Row (Grid layout so UDP PORT never clips!) ---
         profile_row = tk.Frame(outer, bg=COLORS["bg"])
         profile_row.pack(fill="x", pady=(0, 10))
+        profile_row.columnconfigure(0, weight=1)
+        profile_row.columnconfigure(1, weight=0, minsize=92)
 
-        name_col = tk.Frame(profile_row, bg=COLORS["bg"])
-        name_col.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        tk.Label(name_col, text="WIZARD NAME", fg=COLORS["muted"], bg=COLORS["bg"], font=("Segoe UI", 7, "bold")).pack(anchor="w")
+        tk.Label(
+            profile_row,
+            text="WIZARD NAME",
+            fg=COLORS["muted"],
+            bg=COLORS["bg"],
+            font=("Segoe UI", 7, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
+
+        tk.Label(
+            profile_row,
+            text="UDP PORT",
+            fg=COLORS["muted"],
+            bg=COLORS["bg"],
+            font=("Segoe UI", 7, "bold"),
+            anchor="w",
+        ).grid(row=0, column=1, sticky="w")
+
         self.entry_name = tk.Entry(
-            name_col,
+            profile_row,
             textvariable=self.var_name,
             bg=COLORS["input_bg"],
             fg=COLORS["text"],
@@ -534,15 +655,12 @@ class OverlayApp:
             highlightthickness=1,
             font=("Segoe UI", 10),
         )
-        self.entry_name.pack(fill="x", ipady=4, pady=(2, 0))
+        self.entry_name.grid(row=1, column=0, sticky="ew", ipady=4, pady=(2, 0), padx=(0, 8))
 
-        port_col = tk.Frame(profile_row, bg=COLORS["bg"], width=82)
-        port_col.pack(side="right")
-        port_col.pack_propagate(False)
-        tk.Label(port_col, text="UDP PORT", fg=COLORS["muted"], bg=COLORS["bg"], font=("Segoe UI", 7, "bold")).pack(anchor="w")
         self.entry_port = tk.Entry(
-            port_col,
+            profile_row,
             textvariable=self.var_port,
+            width=9,
             bg=COLORS["input_bg"],
             fg=COLORS["text"],
             insertbackground=COLORS["gold"],
@@ -550,42 +668,63 @@ class OverlayApp:
             highlightbackground=COLORS["border"],
             highlightcolor=COLORS["gold"],
             highlightthickness=1,
-            font=("Segoe UI", 10),
+            font=("Consolas", 10),
             justify="center",
         )
-        self.entry_port.pack(fill="x", ipady=4, pady=(2, 0))
+        self.entry_port.grid(row=1, column=1, sticky="ew", ipady=4, pady=(2, 0))
 
-        # --- Mode Switcher (HOST | JOIN) ---
+        # --- 3-Tab Mode Switcher: HOST | JOIN | SCAN SESSIONS ---
         tab_bar = tk.Frame(outer, bg=COLORS["panel"], padx=3, pady=3)
         tab_bar.pack(fill="x", pady=(0, 10))
+        tab_bar.columnconfigure(0, weight=1)
+        tab_bar.columnconfigure(1, weight=1)
+        tab_bar.columnconfigure(2, weight=1)
 
         self.btn_tab_host = tk.Button(
             tab_bar,
-            text="HOST ROOM",
+            text="HOST",
             command=lambda: self._switch_tab("host"),
             bd=0,
             font=("Segoe UI", 9, "bold"),
             cursor="hand2",
             pady=6,
         )
-        self.btn_tab_host.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self.btn_tab_host.grid(row=0, column=0, sticky="ew", padx=(0, 2))
 
         self.btn_tab_join = tk.Button(
             tab_bar,
-            text="JOIN ROOM",
+            text="JOIN",
             command=lambda: self._switch_tab("join"),
             bd=0,
             font=("Segoe UI", 9, "bold"),
             cursor="hand2",
             pady=6,
         )
-        self.btn_tab_join.pack(side="right", fill="x", expand=True, padx=(2, 0))
+        self.btn_tab_join.grid(row=0, column=1, sticky="ew", padx=2)
+
+        self.btn_tab_scan = tk.Button(
+            tab_bar,
+            text="SCAN SESSIONS",
+            command=lambda: self._switch_tab("scan"),
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+            pady=6,
+        )
+        self.btn_tab_scan.grid(row=0, column=2, sticky="ew", padx=(2, 0))
 
         # --- Tab Container ---
-        self.tab_container = tk.Frame(outer, bg=COLORS["panel"], padx=12, pady=10, highlightbackground=COLORS["border"], highlightthickness=1)
+        self.tab_container = tk.Frame(
+            outer,
+            bg=COLORS["panel"],
+            padx=12,
+            pady=10,
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
         self.tab_container.pack(fill="x", pady=(0, 10))
 
-        # HOST Panel
+        # 1) HOST Panel
         self.frame_host = tk.Frame(self.tab_container, bg=COLORS["panel"])
 
         tk.Label(
@@ -648,7 +787,7 @@ class OverlayApp:
             self.lbl_ts_ip.config(text=f"Tailscale: {self.manager.tailscale_ip}:{DEFAULT_PORT}")
             self.ts_row.pack(fill="x", pady=(0, 5))
 
-        self.chk_ghost = tk.Checkbutton(
+        tk.Checkbutton(
             self.frame_host,
             text="Enable Solo Ghost Test Peer (1-PC testing only)",
             variable=self.var_ghost,
@@ -658,8 +797,7 @@ class OverlayApp:
             activeforeground=COLORS["text"],
             selectcolor=COLORS["input_bg"],
             font=("Segoe UI", 8),
-        )
-        self.chk_ghost.pack(anchor="w", pady=(2, 8))
+        ).pack(anchor="w", pady=(2, 8))
 
         self.btn_host_action = tk.Button(
             self.frame_host,
@@ -676,7 +814,7 @@ class OverlayApp:
         )
         self.btn_host_action.pack(fill="x")
 
-        # JOIN Panel
+        # 2) JOIN Panel
         self.frame_join = tk.Frame(self.tab_container, bg=COLORS["panel"])
 
         tk.Label(
@@ -687,11 +825,8 @@ class OverlayApp:
             font=("Segoe UI", 7, "bold"),
         ).pack(anchor="w")
 
-        join_input_row = tk.Frame(self.frame_join, bg=COLORS["panel"])
-        join_input_row.pack(fill="x", pady=(3, 8))
-
         self.entry_host_ip = tk.Entry(
-            join_input_row,
+            self.frame_join,
             textvariable=self.var_host_ip,
             bg=COLORS["input_bg"],
             fg=COLORS["text"],
@@ -702,34 +837,18 @@ class OverlayApp:
             highlightthickness=1,
             font=("Consolas", 10),
         )
-        self.entry_host_ip.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
+        self.entry_host_ip.pack(fill="x", ipady=5, pady=(3, 8))
 
-        self.btn_scan = tk.Button(
-            join_input_row,
-            text="Scan LAN",
-            command=self._on_scan_lan,
-            bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
-            activebackground=COLORS["border"],
-            activeforeground=COLORS["text"],
-            bd=0,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-            padx=10,
-            pady=6,
-        )
-        self.btn_scan.pack(side="right")
-
-        self.frame_lan_results = tk.Frame(self.frame_join, bg=COLORS["panel"])
-        self.frame_lan_results.pack(fill="x", pady=(0, 8))
-        self.lbl_lan_hint = tk.Label(
-            self.frame_lan_results,
-            text="Click 'Scan LAN' or enter your host's IP above.",
+        self.lbl_join_diag = tk.Label(
+            self.frame_join,
+            text="Tip: Use the SCAN SESSIONS tab to find hosts on your LAN automatically.",
             fg=COLORS["muted"],
             bg=COLORS["panel"],
             font=("Segoe UI", 8),
+            wraplength=390,
+            justify="left",
         )
-        self.lbl_lan_hint.pack(anchor="w")
+        self.lbl_join_diag.pack(anchor="w", pady=(0, 8))
 
         self.btn_join_action = tk.Button(
             self.frame_join,
@@ -746,8 +865,51 @@ class OverlayApp:
         )
         self.btn_join_action.pack(fill="x")
 
+        # 3) SCAN SESSIONS Panel (Dedicated tab!)
+        self.frame_scan = tk.Frame(self.tab_container, bg=COLORS["panel"])
+
+        scan_hdr = tk.Frame(self.frame_scan, bg=COLORS["panel"])
+        scan_hdr.pack(fill="x", pady=(0, 8))
+
+        self.lbl_scan_status = tk.Label(
+            scan_hdr,
+            text="Scans LAN broadcast + local subnet for open rooms.",
+            fg=COLORS["muted"],
+            bg=COLORS["panel"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.lbl_scan_status.pack(side="left", fill="x", expand=True)
+
+        self.btn_scan = tk.Button(
+            scan_hdr,
+            text="Scan Now",
+            command=self._on_scan_sessions,
+            bg=COLORS["gold"],
+            fg=COLORS["bg"],
+            activebackground=COLORS["gold_hover"],
+            activeforeground=COLORS["bg"],
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            padx=12,
+            pady=4,
+        )
+        self.btn_scan.pack(side="right")
+
+        self.frame_scan_results = tk.Frame(self.frame_scan, bg=COLORS["panel"])
+        self.frame_scan_results.pack(fill="x")
+        self._render_scan_results(scanning=False)
+
         # --- Party / Peers Panel ---
-        party_box = tk.Frame(outer, bg=COLORS["panel"], padx=10, pady=8, highlightbackground=COLORS["border"], highlightthickness=1)
+        party_box = tk.Frame(
+            outer,
+            bg=COLORS["panel"],
+            padx=10,
+            pady=8,
+            highlightbackground=COLORS["border"],
+            highlightthickness=1,
+        )
         party_box.pack(fill="both", expand=True, pady=(0, 8))
 
         party_hdr = tk.Frame(party_box, bg=COLORS["panel"])
@@ -777,7 +939,7 @@ class OverlayApp:
         action_row = tk.Frame(outer, bg=COLORS["bg"])
         action_row.pack(fill="x", pady=(0, 6))
 
-        self.btn_tp = tk.Button(
+        tk.Button(
             action_row,
             text="Teleport to Peer (F5)",
             command=self._on_teleport,
@@ -789,23 +951,21 @@ class OverlayApp:
             font=("Segoe UI", 8, "bold"),
             cursor="hand2",
             pady=6,
-        )
-        self.btn_tp.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
 
-        self.btn_launch = tk.Button(
+        tk.Button(
             action_row,
-            text="Launch Game",
-            command=self._on_launch_game,
+            text="Allow Firewall (UDP)",
+            command=self._on_fix_firewall,
             bg=COLORS["panel_alt"],
-            fg=COLORS["text"],
+            fg=COLORS["amber"],
             activebackground=COLORS["border"],
-            activeforeground=COLORS["text"],
+            activeforeground=COLORS["amber"],
             bd=0,
             font=("Segoe UI", 8, "bold"),
             cursor="hand2",
             pady=6,
-        )
-        self.btn_launch.pack(side="right", fill="x", expand=True, padx=(4, 0))
+        ).pack(side="right", fill="x", expand=True, padx=(4, 0))
 
         # --- Toast / Feedback & Footer ---
         self.lbl_toast = tk.Label(
@@ -843,18 +1003,24 @@ class OverlayApp:
 
     def _switch_tab(self, tab: str) -> None:
         self.active_tab = tab
+        for frame in (self.frame_host, self.frame_join, self.frame_scan):
+            frame.pack_forget()
+        for btn in (self.btn_tab_host, self.btn_tab_join, self.btn_tab_scan):
+            btn.config(bg=COLORS["panel"], fg=COLORS["muted"])
+
         if tab == "host":
-            self.frame_join.pack_forget()
             self.frame_host.pack(fill="x")
             self.btn_tab_host.config(bg=COLORS["gold"], fg=COLORS["bg"])
-            self.btn_tab_join.config(bg=COLORS["panel"], fg=COLORS["muted"])
-        else:
-            self.frame_host.pack_forget()
+        elif tab == "join":
             self.frame_join.pack(fill="x")
             self.btn_tab_join.config(bg=COLORS["gold"], fg=COLORS["bg"])
-            self.btn_tab_host.config(bg=COLORS["panel"], fg=COLORS["muted"])
+        else:
+            self.frame_scan.pack(fill="x")
+            self.btn_tab_scan.config(bg=COLORS["gold"], fg=COLORS["bg"])
+            if not self.scanning:
+                self._on_scan_sessions()
 
-    def _show_toast(self, message: str, color: str = COLORS["gold"], duration_ms: int = 3500) -> None:
+    def _show_toast(self, message: str, color: str = COLORS["gold"], duration_ms: int = 4000) -> None:
         self.lbl_toast.config(text=message, fg=color)
         if self._toast_after_id:
             try:
@@ -913,66 +1079,95 @@ class OverlayApp:
         self._show_toast(msg, COLORS["green"] if ok else COLORS["red"])
         self._refresh_ui_once()
 
-    def _on_scan_lan(self) -> None:
+    def _on_scan_sessions(self) -> None:
         if self.scanning:
             return
         self.scanning = True
         self.btn_scan.config(text="Scanning...", state="disabled")
-        self._render_lan_results(scanning=True)
+        self.lbl_scan_status.config(text="Scanning LAN & subnet for active sessions...", fg=COLORS["amber"])
+        self._render_scan_results(scanning=True)
+        port = self._parsed_port()
+        extra = [self.var_host_ip.get().strip()] if self.var_host_ip.get().strip() else []
 
         def _worker() -> None:
-            hosts = discover_lan_hosts(timeout=1.6)
+            hosts = discover_lan_hosts(timeout=1.6, port=port, extra_hosts=extra, subnet_scan=True)
             self.root.after(0, lambda: self._on_scan_done(hosts))
 
-        threading.Thread(target=_worker, name="LanScan", daemon=True).start()
+        threading.Thread(target=_worker, name="SessionScan", daemon=True).start()
 
     def _on_scan_done(self, hosts: List[Dict[str, Any]]) -> None:
         self.scanning = False
         self.discovered_hosts = hosts
-        self.btn_scan.config(text="Scan LAN", state="normal")
-        self._render_lan_results(scanning=False)
+        self.btn_scan.config(text="Scan Now", state="normal")
+        if hosts:
+            self.lbl_scan_status.config(
+                text=f"Found {len(hosts)} active session{'s' if len(hosts) != 1 else ''}:",
+                fg=COLORS["green"],
+            )
+        else:
+            self.lbl_scan_status.config(
+                text="No open sessions found. Ensure Host clicked Start Hosting & Allowed Firewall.",
+                fg=COLORS["muted"],
+            )
+        self._render_scan_results(scanning=False)
 
-    def _render_lan_results(self, scanning: bool = False) -> None:
-        for child in self.frame_lan_results.winfo_children():
+    def _render_scan_results(self, scanning: bool = False) -> None:
+        for child in self.frame_scan_results.winfo_children():
             child.destroy()
 
         if scanning:
             tk.Label(
-                self.frame_lan_results,
-                text="Scanning local network for open rooms...",
+                self.frame_scan_results,
+                text="Probing broadcast + local /24 subnet...",
                 fg=COLORS["amber"],
                 bg=COLORS["panel"],
                 font=("Segoe UI", 8),
-            ).pack(anchor="w")
+            ).pack(anchor="w", pady=6)
             return
 
         if not self.discovered_hosts:
             tk.Label(
-                self.frame_lan_results,
-                text="No LAN rooms found. Enter a LAN or Tailscale IP manually.",
+                self.frame_scan_results,
+                text="No sessions detected yet. Click 'Scan Now' once the host starts their room.",
                 fg=COLORS["muted"],
                 bg=COLORS["panel"],
                 font=("Segoe UI", 8),
-            ).pack(anchor="w")
+                wraplength=390,
+                justify="left",
+            ).pack(anchor="w", pady=6)
             return
 
-        for host in self.discovered_hosts[:3]:
+        for host in self.discovered_hosts[:5]:
             ip = host.get("ip", "")
             port = int(host.get("port", DEFAULT_PORT))
             name = host.get("name", "Host")
             players = host.get("players", 1)
             mx = host.get("max", MAX_PLAYERS)
+            rtt = int(host.get("rtt_ms", 0))
             target = f"{ip}:{port}"
 
-            row = tk.Frame(self.frame_lan_results, bg=COLORS["panel_alt"], padx=8, pady=4)
+            row = tk.Frame(self.frame_scan_results, bg=COLORS["panel_alt"], padx=8, pady=6)
             row.pack(fill="x", pady=2)
+
+            left = tk.Frame(row, bg=COLORS["panel_alt"])
+            left.pack(side="left", fill="x", expand=True)
             tk.Label(
-                row,
-                text=f"{name} ({players}/{mx}) — {target}",
+                left,
+                text=f"{name}  ({players}/{mx})",
                 fg=COLORS["text"],
                 bg=COLORS["panel_alt"],
+                font=("Segoe UI", 9, "bold"),
+                anchor="w",
+            ).pack(anchor="w")
+            tk.Label(
+                left,
+                text=f"{target}  •  {rtt} ms",
+                fg=COLORS["muted"],
+                bg=COLORS["panel_alt"],
                 font=("Consolas", 8),
-            ).pack(side="left")
+                anchor="w",
+            ).pack(anchor="w")
+
             tk.Button(
                 row,
                 text="Join",
@@ -982,9 +1177,10 @@ class OverlayApp:
                 activebackground=COLORS["gold_hover"],
                 activeforeground=COLORS["bg"],
                 bd=0,
-                font=("Segoe UI", 8, "bold"),
+                font=("Segoe UI", 9, "bold"),
                 cursor="hand2",
-                padx=8,
+                padx=14,
+                pady=4,
             ).pack(side="right")
 
     def _quick_join(self, target: str) -> None:
@@ -992,18 +1188,16 @@ class OverlayApp:
         snap = self.manager.get_snapshot()
         if snap["active"]:
             self.manager.stop()
+        self._switch_tab("join")
         self._on_join_click()
 
     def _on_teleport(self) -> None:
         self.manager.send_overlay_action("teleport_peer")
         self._show_toast("Sent Teleport to Peer 1 command to game.", COLORS["blue"])
 
-    def _on_launch_game(self) -> None:
-        try:
-            os.startfile("steam://rungameid/990080")
-            self._show_toast("Launching Hogwarts Legacy via Steam...", COLORS["green"])
-        except Exception as exc:
-            self._show_toast(f"Could not launch Steam: {exc}", COLORS["red"])
+    def _on_fix_firewall(self) -> None:
+        ok, msg = add_windows_firewall_rules(self._parsed_port())
+        self._show_toast(msg, COLORS["green"] if ok else COLORS["amber"])
 
     def show_overlay(self) -> None:
         self.visible = True
@@ -1018,16 +1212,45 @@ class OverlayApp:
         self._save_config()
         self.visible = False
         self.root.withdraw()
+        focus_hogwarts_window()
 
-    def toggle_overlay(self) -> None:
-        if self.visible:
-            self.hide_overlay()
-        else:
+    def toggle_overlay(self, force_show: bool = False) -> None:
+        now = time.monotonic()
+        if not force_show and (now - self._last_toggle_ts) < 0.35:
+            return
+        self._last_toggle_ts = now
+        if force_show or not self.visible:
             self.show_overlay()
+        else:
+            self.hide_overlay()
 
     def _poll_hotkey(self) -> None:
+        now = time.monotonic()
         if self.f8_watcher.poll_pressed():
             self.toggle_overlay()
+
+        # Also check IPC toggle signal from UE4SS main.lua
+        seq, action = self._read_toggle_request()
+        if seq > self._last_toggle_seq:
+            self._last_toggle_seq = seq
+            if action == "show":
+                self.toggle_overlay(force_show=True)
+            else:
+                self.toggle_overlay()
+
+        if now - self._last_heartbeat >= 1.0:
+            self._last_heartbeat = now
+            self._write_heartbeat()
+
+        if self.watch_game and (now - self._last_game_check >= 3.0):
+            self._last_game_check = now
+            running = is_hogwarts_running()
+            if running:
+                self._saw_game_running = True
+            elif self._saw_game_running:
+                self.quit_app()
+                return
+
         self.root.after(40, self._poll_hotkey)
 
     def _refresh_ui_once(self) -> None:
@@ -1059,7 +1282,24 @@ class OverlayApp:
         elif game["detected"]:
             self.lbl_game_status.config(text="Game: Menu / Loading", fg=COLORS["amber"])
         else:
-            self.lbl_game_status.config(text="Game: Waiting", fg=COLORS["muted"])
+            self.lbl_game_status.config(text="Game: Mod Not Loaded", fg=COLORS["red"])
+
+        # Diagnostic hint when TX > 6 and RX == 0
+        if state == "connecting" and snap["packets_tx"] >= 6 and snap["packets_rx"] == 0:
+            self.lbl_join_diag.config(
+                text="No reply from host (RX 0). On the Host PC, click 'Allow Firewall (UDP)' and verify both PCs are on the same LAN or Tailscale.",
+                fg=COLORS["amber"],
+            )
+        elif state == "connected":
+            self.lbl_join_diag.config(
+                text=f"Connected to {snap['host_target']}!",
+                fg=COLORS["green"],
+            )
+        else:
+            self.lbl_join_diag.config(
+                text="Tip: Use the SCAN SESSIONS tab to find hosts on your LAN automatically.",
+                fg=COLORS["muted"],
+            )
 
         # Update Host / Join buttons
         if snap["active"] and snap["role"] == "host":
@@ -1085,18 +1325,22 @@ class OverlayApp:
         if not snap["active"]:
             tk.Label(
                 self.party_list_frame,
-                text="Not in a session. Host a room or Join a friend above.",
+                text="Not in a session. Host, Join, or Scan Sessions above.",
                 fg=COLORS["muted"],
                 bg=COLORS["panel"],
                 font=("Segoe UI", 8),
             ).pack(anchor="w", pady=4)
         else:
-            role_tag = "HOST" if snap["role"] == "host" else f"PEER {snap['local_peer_id'] if snap['local_peer_id'] is not None else '?'}"
+            role_tag = (
+                "HOST"
+                if snap["role"] == "host"
+                else f"PEER {snap['local_peer_id'] if snap['local_peer_id'] is not None else '?'}"
+            )
             self._add_party_row(
                 f"{snap['player_name']} (You)",
                 role_tag,
-                "In-World" if game["in_world"] else "Waiting",
-                COLORS["green"] if game["in_world"] else COLORS["amber"],
+                "In-World" if game["in_world"] else ("Menu" if game["detected"] else "No Mod"),
+                COLORS["green"] if game["in_world"] else (COLORS["amber"] if game["detected"] else COLORS["red"]),
             )
             for p in snap["peers"]:
                 tag = "GHOST" if p["is_ghost"] else (f"{int(p['rtt_ms'])} ms" if p["rtt_ms"] > 0 else "LAN")
@@ -1119,6 +1363,10 @@ class OverlayApp:
         self._save_config()
         self.manager.stop()
         try:
+            self.heartbeat_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
             self.root.destroy()
         except Exception:
             pass
@@ -1130,13 +1378,49 @@ class OverlayApp:
             self.manager.stop()
 
 
+def _acquire_single_instance_mutex() -> Tuple[bool, Any]:
+    """Return (is_first_instance, mutex_handle)."""
+    if sys.platform != "win32":
+        return True, None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        last_err = kernel32.GetLastError()
+        if last_err == ERROR_ALREADY_EXISTS:
+            return False, handle
+        return True, handle
+    except Exception:
+        return True, None
+
+
+def _signal_existing_instance(ipc_dir: Path, action: str = "show") -> None:
+    toggle_path = ipc_dir / "overlay_toggle.txt"
+    seq = 1
+    if toggle_path.exists():
+        try:
+            for line in toggle_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("seq="):
+                    seq = int(line.split("=", 1)[1].strip()) + 1
+        except Exception:
+            pass
+    atomic_write(toggle_path, f"seq={seq}\naction={action}\n")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="HogwartsP2PCoop F8 Host/Join Overlay")
+    parser = argparse.ArgumentParser(description="HogwartsP2PCoop F8 Host/Join/Scan Overlay")
     parser.add_argument("--hidden", action="store_true", help="Start hidden until F8 is pressed")
+    parser.add_argument("--watch-game", action="store_true", help="Auto-close when HogwartsLegacy.exe exits")
     parser.add_argument("--ipc-dir", type=Path, default=None, help="Override IPC directory")
     args = parser.parse_args(argv)
 
-    app = OverlayApp(start_hidden=args.hidden, ipc_dir=args.ipc_dir)
+    ipc_dir = args.ipc_dir or default_ipc_dir()
+    is_first, _mutex = _acquire_single_instance_mutex()
+    if not is_first:
+        if not args.hidden:
+            _signal_existing_instance(ipc_dir, action="show")
+        return 0
+
+    app = OverlayApp(start_hidden=args.hidden, watch_game=args.watch_game, ipc_dir=ipc_dir)
     app.run()
     return 0
 

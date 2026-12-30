@@ -47,6 +47,33 @@ local lastMeta = nil
 local lastOverlayCmdSeq = 0
 local tickCount = 0
 
+local function getOverlayScriptPath()
+  local ok, info = pcall(debug.getinfo, 1, "S")
+  if ok and info and info.source then
+    local src = tostring(info.source):gsub("^@", ""):gsub("/", "\\")
+    local modDir = src:match("^(.*)\\Scripts\\[^\\]+$")
+    if modDir then
+      local p = modDir .. "\\Network\\overlay.py"
+      local f = io.open(p, "r")
+      if f then f:close(); return p end
+    end
+  end
+  return nil
+end
+
+local function launchOverlayProcess(hidden)
+  local scriptPath = getOverlayScriptPath()
+  if not scriptPath then
+    ipc.log("Overlay script Network\\overlay.py not found next to Scripts\\")
+    return false
+  end
+  local flags = hidden and "--hidden --watch-game" or "--watch-game"
+  local cmd = 'start "" pythonw "' .. scriptPath .. '" ' .. flags
+  ipc.log("Launching in-game F8 overlay: " .. cmd)
+  pcall(os.execute, cmd)
+  return true
+end
+
 local function jesc(s)
   return tostring(s or ""):gsub("\\", "\\\\"):gsub('"', '\\"')
 end
@@ -108,6 +135,15 @@ local function registerHotkeys()
     RegisterKeyBind(Key.F7, function()
       ExecuteInGameThread(function() ipc.sendCommand("cycle_ghost_mode") end)
     end)
+    RegisterKeyBind(Key.F8, function()
+      ExecuteInGameThread(function()
+        if ipc.isOverlayAlive() then
+          ipc.sendOverlayToggle("toggle")
+        else
+          launchOverlayProcess(false)
+        end
+      end)
+    end)
     RegisterKeyBind(Key.F9, function()
       ExecuteInGameThread(function()
         local summary = remote.getSummary()
@@ -140,6 +176,11 @@ end
 
 registerHotkeys()
 
+-- Auto-start the F8 overlay hidden in the background when Hogwarts Legacy loads the mod
+if not ipc.isOverlayAlive() then
+  launchOverlayProcess(true)
+end
+
 LoopAsync(50, function()
   ExecuteInGameThread(function()
     pcall(function()
@@ -157,6 +198,9 @@ LoopAsync(50, function()
             in_world = 0, level = "", quest = "", enemy_ok = 0, enemy_x = 0, enemy_y = 0, enemy_z = 0,
           })
           ipc.log("Left playable world (menu/loading) - cleared remote peers")
+        end
+        if tickCount % 20 == 0 then
+          writeModStatus(nil)
         end
         return
       end
