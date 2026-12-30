@@ -438,68 +438,18 @@ def project_world_to_screen(
     return sx, sy, dist_m
 
 
-def hud_spell_style(kind: str, spell: str) -> Tuple[str, str, str]:
-    """Return (outer_hex, core_hex, display_label) for a spell."""
-    low = (spell or "").lower()
-    if "avada" in low:
-        return "#14ff44", "#d6ffdf", "AVADA KEDAVRA"
-    if "crucio" in low:
-        return "#28f04c", "#dbffe0", "CRUCIO"
-    if "imperio" in low:
-        return "#28f04c", "#dbffe0", "IMPERIO"
-    if "incendio" in low:
-        return "#ff4814", "#fff0b8", "INCENDIO"
-    if "confringo" in low:
-        return "#ff5518", "#fff0b8", "CONFRINGO"
-    if "bombarda" in low:
-        return "#ff5c1a", "#fff2c2", "BOMBARDA"
-    if "diffindo" in low:
-        return "#ff2238", "#ffd6dc", "DIFFINDO"
-    if "expelliarmus" in low:
-        return "#ff2430", "#ffd9dc", "EXPELLIARMUS"
-    if "glacius" in low:
-        return "#32e2ff", "#e8fbff", "GLACIUS"
-    if "arresto" in low:
-        return "#40d8ff", "#e8fbff", "ARRESTO MOMENTUM"
-    if "levioso" in low:
-        return "#ffd926", "#fffbe0", "LEVIOSO"
-    if "transform" in low:
-        return "#ffd426", "#fffbe0", "TRANSFORMATION"
-    if "accio" in low:
-        return "#bf42ff", "#f3dbff", "ACCIO"
-    if "depulso" in low:
-        return "#b83dff", "#f3dbff", "DEPULSO"
-    if "descendo" in low:
-        return "#b83dff", "#f3dbff", "DESCENDO"
-    if "flipendo" in low:
-        return "#c64dff", "#f5e0ff", "FLIPENDO"
-    if kind == "protego" or "protego" in low:
-        return "#33a8ff", "#dff2ff", "PROTEGO"
-    if kind == "utility" or "revelio" in low:
-        label = spell.upper().replace("_", " ") if spell else "REVELIO"
-        return "#7ad8ff", "#ebfaff", label
-    if "heavy" in low or kind == "heavy":
-        return "#ff4c1a", "#ffe9c2", (spell.upper().replace("_", " ") if spell else "HEAVY CAST")
-    return "#ff9430", "#fff4d1", ""
-
-
 class NameplateHUD:
     """
-    100% crash-proof, click-through transparent Win32 overlay that draws:
-      - Overhead Player Name + Health Bar + Distance
-      - 3D-projected glowing spell bolts, comet trails, Protego shields, Lumos orbs,
-        Revelio rings, and spell callouts (visible even in bright daylight!)
-    Runs in Python outside Hogwarts Legacy (zero FText / UE4SS crash risk!).
+    Click-through transparent Win32 overlay that draws each remote player's
+    Overhead Name + Health Bar + Distance ONLY.
+    Never draws fake 2D spell stickers/ovals — all spell VFX are rendered in-engine
+    using original Hogwarts Legacy Niagara/Cascade assets via spell_replication.lua.
     """
 
     def __init__(self, root: tk.Tk, manager: SessionManager) -> None:
         self.root = root
         self.manager = manager
         self.max_hp_by_pid: Dict[int, float] = {}
-        self.last_cast_seq_by_pid: Dict[int, int] = {}
-        self.hud_bolts: List[Dict[str, Any]] = []
-        self.hud_rings: List[Dict[str, Any]] = []
-        self.hud_callouts: Dict[int, Tuple[str, str, float]] = {}
         self.visible = False
         self.sw = root.winfo_screenwidth()
         self.sh = root.winfo_screenheight()
@@ -553,67 +503,6 @@ class NameplateHUD:
         except (KeyError, ValueError):
             return None
 
-    def _spawn_hud_cast(self, p: Dict[str, Any], now: float) -> None:
-        kind = str(p.get("cast_kind", "light"))
-        spell = str(p.get("cast_spell", ""))
-        if kind == "lumos":
-            return
-        outer_col, core_col, label = hud_spell_style(kind, spell)
-        pid = int(p["pid"])
-        if label:
-            self.hud_callouts[pid] = (label, outer_col, now + 1.4)
-
-        px, py, pz = float(p["x"]), float(p["y"]), float(p["z"])
-        fwd = math.radians(float(p.get("yaw", 0.0)) + 90.0)
-        ox = px + math.cos(fwd) * 55.0
-        oy = py + math.sin(fwd) * 55.0
-        oz = pz + 130.0
-
-        if kind in ("protego", "utility") or "incendio" in spell.lower():
-            self.hud_rings.append(
-                {
-                    "x": px,
-                    "y": py,
-                    "z": pz + 115.0,
-                    "col": outer_col,
-                    "core": core_col,
-                    "t0": now,
-                    "dur": 0.75 if kind == "protego" else 0.55,
-                    "max_r": 90 if kind == "protego" else 115,
-                }
-            )
-            return
-
-        tx, ty, tz = float(p.get("cast_tx", 0.0)), float(p.get("cast_ty", 0.0)), float(p.get("cast_tz", 0.0))
-        if abs(tx) + abs(ty) > 10.0:
-            dx, dy, dz = tx - ox, ty - oy, tz - oz
-        else:
-            dx, dy, dz = math.cos(fwd) * 1400.0, math.sin(fwd) * 1400.0, 0.0
-        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if dist < 1.0:
-            dx, dy, dz, dist = math.cos(fwd), math.sin(fwd), 0.0, 1.0
-        speed = 2800.0 if kind == "light" else 2450.0
-        self.hud_bolts.append(
-            {
-                "x": ox,
-                "y": oy,
-                "z": oz,
-                "px": ox,
-                "py": oy,
-                "pz": oz,
-                "vx": (dx / dist) * speed,
-                "vy": (dy / dist) * speed,
-                "vz": (dz / dist) * speed,
-                "col": outer_col,
-                "core": core_col,
-                "size": 10 if kind == "heavy" else 7,
-                "t0": now,
-                "dur": 0.65,
-            }
-        )
-        if len(self.hud_bolts) > 16:
-            self.hud_bolts = self.hud_bolts[-16:]
-
     def update(self) -> None:
         snap = self.manager.get_snapshot()
         peers = [p for p in snap.get("peers", []) if p.get("in_world")]
@@ -624,11 +513,8 @@ class NameplateHUD:
                 self.canvas.delete("all")
                 self.win.withdraw()
                 self.visible = False
-            self.hud_bolts.clear()
-            self.hud_rings.clear()
             return
 
-        now = time.monotonic()
         cam_pos, cam_rot, fov = cam
         if not self.visible:
             self.win.deiconify()
@@ -644,35 +530,12 @@ class NameplateHUD:
             self.visible = True
 
         self.canvas.delete("all")
-
-        # 1. Detect new casts & draw nameplates + Lumos orbs
         for p in peers:
             pid = int(p["pid"])
-            cseq = int(p.get("cast_seq", 0))
-            if cseq > 0 and cseq != self.last_cast_seq_by_pid.get(pid, 0):
-                self.last_cast_seq_by_pid[pid] = cseq
-                self._spawn_hud_cast(p, now)
-
             hp = max(0.0, float(p.get("hp", 100.0)))
             prev_max = self.max_hp_by_pid.get(pid, 100.0)
             max_hp = max(prev_max, hp, 100.0)
             self.max_hp_by_pid[pid] = max_hp
-
-            # Lumos wand-tip glow orb
-            if int(p.get("lumos", 0)) == 1:
-                fwd = math.radians(float(p.get("yaw", 0.0)) + 90.0)
-                lproj = project_world_to_screen(
-                    (float(p["x"]) + math.cos(fwd) * 55.0, float(p["y"]) + math.sin(fwd) * 55.0, float(p["z"]) + 135.0),
-                    cam_pos,
-                    cam_rot,
-                    fov,
-                    self.sw,
-                    self.sh,
-                )
-                if lproj is not None:
-                    lx, ly, _ = lproj
-                    self.canvas.create_oval(lx - 13, ly - 13, lx + 13, ly + 13, fill="#bfe8ff", outline="#ffffff", width=1)
-                    self.canvas.create_oval(lx - 6, ly - 6, lx + 6, ly + 6, fill="#ffffff", outline="")
 
             proj = project_world_to_screen(
                 (float(p["x"]), float(p["y"]), float(p["z"]) + 215.0),
@@ -689,13 +552,6 @@ class NameplateHUD:
             ratio = max(0.0, min(1.0, hp / max_hp))
             bar_col = COLORS["green"] if ratio > 0.6 else (COLORS["amber"] if ratio > 0.3 else COLORS["red"])
 
-            # Brief spell callout above name
-            callout = self.hud_callouts.get(pid)
-            if callout and now < callout[2]:
-                clabel, ccol, _ = callout
-                self.canvas.create_text(sx + 1, sy - 33, text=clabel, fill="#000000", font=("Segoe UI", 9, "bold"))
-                self.canvas.create_text(sx, sy - 34, text=clabel, fill=ccol, font=("Segoe UI", 9, "bold"))
-
             label_text = f"{name}  ({int(dist_m)}m)"
             self.canvas.create_text(sx + 1, sy - 15, text=label_text, fill="#000000", font=("Segoe UI", 11, "bold"))
             self.canvas.create_text(sx, sy - 16, text=label_text, fill=COLORS["gold"], font=("Segoe UI", 11, "bold"))
@@ -711,52 +567,6 @@ class NameplateHUD:
             hp_str = f"{int(round(hp))} / {int(round(max_hp))} HP"
             self.canvas.create_text(sx + 1, y0 + bar_h + 9, text=hp_str, fill="#000000", font=("Segoe UI", 8, "bold"))
             self.canvas.create_text(sx, y0 + bar_h + 8, text=hp_str, fill=COLORS["text"], font=("Segoe UI", 8, "bold"))
-
-        # 2. Step & render 3D-projected glowing spell bolts + comet trails
-        dt = 0.033
-        alive_bolts: List[Dict[str, Any]] = []
-        for b in self.hud_bolts:
-            age = now - b["t0"]
-            if age >= b["dur"]:
-                continue
-            b["px"], b["py"], b["pz"] = b["x"], b["y"], b["z"]
-            b["x"] += b["vx"] * dt
-            b["y"] += b["vy"] * dt
-            b["z"] += b["vz"] * dt
-            alive_bolts.append(b)
-            head_p = project_world_to_screen((b["x"], b["y"], b["z"]), cam_pos, cam_rot, fov, self.sw, self.sh)
-            if head_p is None:
-                continue
-            hx, hy, dist_m = head_p
-            scale = max(0.45, min(1.8, 8.0 / max(dist_m, 1.5)))
-            r_out = b["size"] * scale
-            r_in = r_out * 0.52
-            tail_p = project_world_to_screen((b["px"], b["py"], b["pz"]), cam_pos, cam_rot, fov, self.sw, self.sh)
-            if tail_p is not None:
-                tx2, ty2, _ = tail_p
-                self.canvas.create_line(tx2, ty2, hx, hy, fill=b["col"], width=max(3, int(r_out * 1.1)), capstyle="round")
-                self.canvas.create_line(tx2, ty2, hx, hy, fill=b["core"], width=max(2, int(r_in * 0.9)), capstyle="round")
-            self.canvas.create_oval(hx - r_out, hy - r_out, hx + r_out, hy + r_out, fill=b["col"], outline="")
-            self.canvas.create_oval(hx - r_in, hy - r_in, hx + r_in, hy + r_in, fill=b["core"], outline="")
-        self.hud_bolts = alive_bolts
-
-        # 3. Step & render Protego shields / Incendio bursts / Revelio rings
-        alive_rings: List[Dict[str, Any]] = []
-        for r in self.hud_rings:
-            age = now - r["t0"]
-            if age >= r["dur"]:
-                continue
-            alive_rings.append(r)
-            rp = project_world_to_screen((r["x"], r["y"], r["z"]), cam_pos, cam_rot, fov, self.sw, self.sh)
-            if rp is None:
-                continue
-            rx, ry, dist_m = rp
-            frac = age / r["dur"]
-            scale = max(0.4, min(1.8, 7.0 / max(dist_m, 1.5)))
-            rad = (18.0 + r["max_r"] * frac) * scale
-            self.canvas.create_oval(rx - rad, ry - rad, rx + rad, ry + rad, outline=r["col"], width=4)
-            self.canvas.create_oval(rx - rad * 0.72, ry - rad * 0.72, rx + rad * 0.72, ry + rad * 0.72, outline=r["core"], width=2)
-        self.hud_rings = alive_rings
 
     def destroy(self) -> None:
         try:

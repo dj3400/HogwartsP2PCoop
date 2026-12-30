@@ -164,17 +164,46 @@ function M.readPeersCasts()
   if not text then return nil end
   local out = {}
   for line in text:gmatch("[^\r\n]+") do
-    local pid, seq, kind, tx, ty, tz, spell =
-      line:match("^(%d+)%s+(%d+)%s+(%a+)%s+([%-%.%d]+)%s+([%-%.%d]+)%s+([%-%.%d]+)%s*(.*)$")
-    if pid and seq and kind then
-      out[tonumber(pid)] = {
-        seq = tonumber(seq),
-        kind = kind,
-        tx = tonumber(tx) or 0,
-        ty = tonumber(ty) or 0,
-        tz = tonumber(tz) or 0,
-        spell = spell or "",
-      }
+    if line:find("|", 1, true) then
+      local cols = {}
+      local idx = 1
+      for part in (line .. "|"):gmatch("([^|]*)|") do
+        cols[idx] = part
+        idx = idx + 1
+      end
+      local pid = tonumber(cols[1])
+      local seq = tonumber(cols[2])
+      if pid and seq and cols[3] then
+        out[pid] = {
+          seq = seq,
+          kind = cols[3],
+          ox = tonumber(cols[4]) or 0,
+          oy = tonumber(cols[5]) or 0,
+          oz = tonumber(cols[6]) or 0,
+          tx = tonumber(cols[7]) or 0,
+          ty = tonumber(cols[8]) or 0,
+          tz = tonumber(cols[9]) or 0,
+          spell = cols[10] or "",
+          muzzle_fx = cols[11] or "",
+          proj_fx = cols[12] or "",
+          impact_fx = cols[13] or "",
+        }
+      end
+    else
+      local pid, seq, kind, tx, ty, tz, spell =
+        line:match("^(%d+)%s+(%d+)%s+(%a+)%s+([%-%.%d]+)%s+([%-%.%d]+)%s+([%-%.%d]+)%s*(.*)$")
+      if pid and seq and kind then
+        out[tonumber(pid)] = {
+          seq = tonumber(seq),
+          kind = kind,
+          ox = 0, oy = 0, oz = 0,
+          tx = tonumber(tx) or 0,
+          ty = tonumber(ty) or 0,
+          tz = tonumber(tz) or 0,
+          spell = spell or "",
+          muzzle_fx = "", proj_fx = "", impact_fx = "",
+        }
+      end
     end
   end
   return out

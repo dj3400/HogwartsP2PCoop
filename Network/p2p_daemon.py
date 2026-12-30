@@ -169,9 +169,15 @@ class PeerRecord:
         self.last_cast_seq: int = 0
         self.last_cast_kind: str = ""
         self.last_cast_spell: str = ""
+        self.last_cast_ox: float = 0.0
+        self.last_cast_oy: float = 0.0
+        self.last_cast_oz: float = 0.0
         self.last_cast_tx: float = 0.0
         self.last_cast_ty: float = 0.0
         self.last_cast_tz: float = 0.0
+        self.last_cast_mfx: str = ""
+        self.last_cast_pfx: str = ""
+        self.last_cast_ifx: str = ""
         self.last_dmg_seq: int = 0
         self.last_dmg: Optional[Dict[str, Any]] = None
         self.last_revive_seq: int = 0
@@ -725,9 +731,15 @@ class P2PDaemon:
                 peer.last_cast_seq = int(msg.get("seq", 0))
                 peer.last_cast_kind = str(msg.get("kind", "light"))
                 peer.last_cast_spell = str(msg.get("spell", ""))
+                peer.last_cast_ox = float(msg.get("ox", 0.0))
+                peer.last_cast_oy = float(msg.get("oy", 0.0))
+                peer.last_cast_oz = float(msg.get("oz", 0.0))
                 peer.last_cast_tx = float(msg.get("tx", 0.0))
                 peer.last_cast_ty = float(msg.get("ty", 0.0))
                 peer.last_cast_tz = float(msg.get("tz", 0.0))
+                peer.last_cast_mfx = str(msg.get("mfx", ""))
+                peer.last_cast_pfx = str(msg.get("pfx", ""))
+                peer.last_cast_ifx = str(msg.get("ifx", ""))
                 relay = dict(msg)
                 relay["pid"] = pid
                 self._broadcast(relay, exclude_pid=pid)
@@ -801,9 +813,15 @@ class P2PDaemon:
                     peer.last_cast_seq = int(msg.get("seq", 0))
                     peer.last_cast_kind = str(msg.get("kind", "light"))
                     peer.last_cast_spell = str(msg.get("spell", ""))
+                    peer.last_cast_ox = float(msg.get("ox", 0.0))
+                    peer.last_cast_oy = float(msg.get("oy", 0.0))
+                    peer.last_cast_oz = float(msg.get("oz", 0.0))
                     peer.last_cast_tx = float(msg.get("tx", 0.0))
                     peer.last_cast_ty = float(msg.get("ty", 0.0))
                     peer.last_cast_tz = float(msg.get("tz", 0.0))
+                    peer.last_cast_mfx = str(msg.get("mfx", ""))
+                    peer.last_cast_pfx = str(msg.get("pfx", ""))
+                    peer.last_cast_ifx = str(msg.get("ifx", ""))
             elif mtype == "dmg":
                 pid = int(msg.get("pid", -1))
                 if pid in self.peers:
@@ -894,9 +912,15 @@ class P2PDaemon:
                             "seq": seq,
                             "kind": cast_kv.get("kind", "light"),
                             "spell": cast_kv.get("spell", ""),
+                            "ox": float(cast_kv.get("ox", 0.0) or 0.0),
+                            "oy": float(cast_kv.get("oy", 0.0) or 0.0),
+                            "oz": float(cast_kv.get("oz", 0.0) or 0.0),
                             "tx": float(cast_kv.get("tx", 0.0) or 0.0),
                             "ty": float(cast_kv.get("ty", 0.0) or 0.0),
                             "tz": float(cast_kv.get("tz", 0.0) or 0.0),
+                            "mfx": cast_kv.get("muzzle_fx", ""),
+                            "pfx": cast_kv.get("proj_fx", ""),
+                            "ifx": cast_kv.get("impact_fx", ""),
                         }
                     )
 
@@ -1005,7 +1029,13 @@ class P2PDaemon:
             )
             if p.last_cast_seq > 0:
                 cast_lines.append(
-                    f"{pid} {p.last_cast_seq} {p.last_cast_kind} {p.last_cast_tx:.1f} {p.last_cast_ty:.1f} {p.last_cast_tz:.1f} {p.last_cast_spell}"
+                    f"{pid}|{p.last_cast_seq}|{p.last_cast_kind}|"
+                    f"{p.last_cast_ox:.1f}|{p.last_cast_oy:.1f}|{p.last_cast_oz:.1f}|"
+                    f"{p.last_cast_tx:.1f}|{p.last_cast_ty:.1f}|{p.last_cast_tz:.1f}|"
+                    f"{p.last_cast_spell.replace('|', '_')}|"
+                    f"{p.last_cast_mfx.replace('|', '_')}|"
+                    f"{p.last_cast_pfx.replace('|', '_')}|"
+                    f"{p.last_cast_ifx.replace('|', '_')}"
                 )
             if p.last_dmg is not None and p.last_dmg_seq > 0:
                 d = p.last_dmg

@@ -4,6 +4,7 @@
 -- bidirectional 1-4 player P2P combat/revive sync.
 local ipc = require("ipc")
 local app = require("appearance")
+local spellAssets = require("spell_assets")
 
 local M = {}
 
@@ -444,8 +445,9 @@ local function spellNameFromObj(obj)
   return normalizeSpellName(name)
 end
 
+local lastCastOrigin = nil
 local lastCastKey = ""
-local function emitCast(kind, what)
+local function emitCast(kind, what, spellToolObj)
   local now = os.clock()
   local clean = normalizeSpellName(what)
   if clean == "" then clean = tostring(kind) end
@@ -460,6 +462,13 @@ local function emitCast(kind, what)
   if kind == "light" or kind == "heavy" or kind == "protego" then
     lumosState = 0
   end
+
+  local vfx = spellAssets.resolveFromSpellTool(clean, spellToolObj)
+  local ox, oy, oz = 0, 0, 0
+  if lastCastOrigin then
+    ox, oy, oz = lastCastOrigin.x, lastCastOrigin.y, lastCastOrigin.z
+  end
+
   local tx, ty, tz = 0, 0, 0
   if cachedEnemy and (kind == "light" or kind == "heavy") then
     tx, ty, tz = cachedEnemy.x, cachedEnemy.y, cachedEnemy.z
@@ -474,7 +483,11 @@ local function emitCast(kind, what)
   end
   ipc.writeAtomic(
     "local.cast",
-    string.format("seq=%d\nkind=%s\nspell=%s\ntx=%.1f\nty=%.1f\ntz=%.1f\n", castSeq, kind, clean, tx, ty, tz)
+    string.format(
+      "seq=%d\nkind=%s\nspell=%s\nox=%.1f\noy=%.1f\noz=%.1f\ntx=%.1f\nty=%.1f\ntz=%.1f\nmuzzle_fx=%s\nproj_fx=%s\nimpact_fx=%s\n",
+      castSeq, kind, clean, ox, oy, oz, tx, ty, tz,
+      vfx.muzzle or "", vfx.proj or "", vfx.impact or ""
+    )
   )
   if M.castsSent <= 60 then
     ipc.log("cast sent #" .. castSeq .. ": " .. kind .. " (" .. clean .. ")")
@@ -542,9 +555,11 @@ function M.ensureWandHooks(pawn)
         if not me or me ~= castWandAt then return end
         if role == "protego" then emitCast("protego", "Protego"); return end
         local what = ""
+        local stObj = nil
         pcall(function()
           local v = a1 and a1:get()
           if type(v) == "userdata" then
+            stObj = v
             what = spellNameFromObj(v)
           elseif v ~= nil then
             what = normalizeSpellName(v)
@@ -553,11 +568,14 @@ function M.ensureWandHooks(pawn)
         if what == "" or what == "None" or what == "false" or what == "true" then
           pcall(function()
             local st = self:get():GetActiveSpellTool()
-            if valid(st) then what = spellNameFromObj(st) end
+            if valid(st) then
+              stObj = st
+              what = spellNameFromObj(st)
+            end
           end)
         end
         if what ~= "" then
-          emitCast(kindOfCast(what), what)
+          emitCast(kindOfCast(what), what, stObj)
         end
       end)
     end)
@@ -587,7 +605,7 @@ function M.ensureWandHooks(pawn)
         if not isLocal then return end
         local sname = spellNameFromObj(st)
         if sname ~= "" and sname ~= "SpellTool" then
-          emitCast(kindOfCast(sname), sname)
+          emitCast(kindOfCast(sname), sname, st)
         end
       end)
     end)
@@ -671,6 +689,23 @@ function M.readLocalState(pawn, now, pc)
   s.cam_ok = cam.ok
   s.cam_x, s.cam_y, s.cam_z = cam.x, cam.y, cam.z
   s.cam_pitch, s.cam_yaw, s.cam_roll, s.cam_fov = cam.pitch, cam.yaw, cam.roll, cam.fov
+
+  -- Track real wand socket origin for replicated spell projectiles
+  local gotWandOrigin = false
+  pcall(function()
+    local m = pawn.Mesh
+    if valid(m) and m.GetSocketLocation then
+      local sl = m:GetSocketLocation(FName("WandSocket"))
+      if sl and (math.abs(sl.X) + math.abs(sl.Y)) > 10.0 then
+        lastCastOrigin = { x = sl.X, y = sl.Y, z = sl.Z }
+        gotWandOrigin = true
+      end
+    end
+  end)
+  if not gotWandOrigin and (math.abs(s.x) + math.abs(s.y)) > 10.0 then
+    local fwd = math.rad((s.yaw or 0) + 90.0)
+    lastCastOrigin = { x = s.x + math.cos(fwd) * 55.0, y = s.y + math.sin(fwd) * 55.0, z = s.z + 128.0 }
+  end
 
   s.in_world = 1
   return s
