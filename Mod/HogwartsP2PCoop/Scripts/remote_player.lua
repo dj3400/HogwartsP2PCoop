@@ -183,25 +183,25 @@ local MAX_ACTIVE_BOLTS = 8
 local function spellProfileFor(kind, spell)
   local l = tostring(spell or ""):lower()
   if l:find("avada", 1, true) then
-    return { r = 0.05, g = 1.0, b = 0.22, intensity = 28000, radius = 440, speed = 3200, ticks = 22, burst = 34000, aoe = false }
+    return { r = 0.05, g = 1.0, b = 0.22, intensity = 420000, radius = 720, speed = 3200, ticks = 22, burst = 520000, aoe = false }
   elseif l:find("crucio", 1, true) or l:find("imperio", 1, true) then
-    return { r = 0.14, g = 0.96, b = 0.30, intensity = 22000, radius = 380, speed = 2800, ticks = 20, burst = 26000, aoe = false }
+    return { r = 0.14, g = 0.96, b = 0.30, intensity = 340000, radius = 640, speed = 2800, ticks = 20, burst = 400000, aoe = false }
   elseif l:find("incendio", 1, true) then
-    return { r = 1.0, g = 0.24, b = 0.03, intensity = 26000, radius = 480, speed = 900, ticks = 10, burst = 30000, aoe = true }
+    return { r = 1.0, g = 0.24, b = 0.03, intensity = 400000, radius = 760, speed = 900, ticks = 10, burst = 480000, aoe = true }
   elseif l:find("confringo", 1, true) or l:find("bombarda", 1, true) then
-    return { r = 1.0, g = 0.26, b = 0.04, intensity = 24000, radius = 420, speed = 2400, ticks = 22, burst = 34000, aoe = false }
+    return { r = 1.0, g = 0.26, b = 0.04, intensity = 360000, radius = 680, speed = 2400, ticks = 22, burst = 480000, aoe = false }
   elseif l:find("diffindo", 1, true) or l:find("expelliarmus", 1, true) then
-    return { r = 1.0, g = 0.08, b = 0.14, intensity = 20000, radius = 360, speed = 2900, ticks = 20, burst = 24000, aoe = false }
+    return { r = 1.0, g = 0.08, b = 0.14, intensity = 300000, radius = 620, speed = 2900, ticks = 20, burst = 380000, aoe = false }
   elseif l:find("glacius", 1, true) or l:find("arresto", 1, true) then
-    return { r = 0.18, g = 0.88, b = 1.0, intensity = 19000, radius = 380, speed = 2600, ticks = 20, burst = 24000, aoe = false }
+    return { r = 0.18, g = 0.88, b = 1.0, intensity = 280000, radius = 620, speed = 2600, ticks = 20, burst = 360000, aoe = false }
   elseif l:find("levioso", 1, true) or l:find("transform", 1, true) then
-    return { r = 1.0, g = 0.86, b = 0.12, intensity = 18000, radius = 360, speed = 2500, ticks = 20, burst = 22000, aoe = false }
+    return { r = 1.0, g = 0.86, b = 0.12, intensity = 280000, radius = 620, speed = 2500, ticks = 20, burst = 360000, aoe = false }
   elseif l:find("accio", 1, true) or l:find("flipendo", 1, true) or l:find("depulso", 1, true) or l:find("descendo", 1, true) then
-    return { r = 0.74, g = 0.22, b = 1.0, intensity = 19000, radius = 380, speed = 2600, ticks = 20, burst = 24000, aoe = false }
+    return { r = 0.74, g = 0.22, b = 1.0, intensity = 300000, radius = 620, speed = 2600, ticks = 20, burst = 380000, aoe = false }
   elseif kind == "heavy" then
-    return { r = 1.0, g = 0.24, b = 0.06, intensity = 18000, radius = 360, speed = 2400, ticks = 21, burst = 24000, aoe = false }
+    return { r = 1.0, g = 0.24, b = 0.06, intensity = 280000, radius = 600, speed = 2400, ticks = 21, burst = 360000, aoe = false }
   end
-  return { r = 1.0, g = 0.58, b = 0.18, intensity = 11000, radius = 290, speed = 2800, ticks = 19, burst = 14000, aoe = false }
+  return { r = 1.0, g = 0.58, b = 0.18, intensity = 170000, radius = 480, speed = 2800, ticks = 19, burst = 220000, aoe = false }
 end
 
 local function spawnLightActor(world, loc, intensity, radius, r, g, b)
@@ -217,6 +217,7 @@ local function spawnLightActor(world, loc, intensity, radius, r, g, b)
       local lc = a.PointLightComponent or a.LightComponent
       if valid(lc) then
         pcall(function() lc:SetMobility(2) end) -- EComponentMobility::Movable
+        pcall(function() lc:SetCastShadows(false) end)
         pcall(function() lc:SetIntensity(intensity) end)
         pcall(function() lc:SetAttenuationRadius(radius) end)
         pcall(function() lc:SetLightColor({ R = r, G = g, B = b, A = 1.0 }, true) end)
@@ -443,21 +444,21 @@ local function updateWandLight(world, rec)
       local lc = rec.wandLight.PointLightComponent or rec.wandLight.LightComponent
       if valid(lc) then
         if (rec.protegoTicks or 0) > 0 then
-          lc:SetIntensity(14000)
-          lc:SetAttenuationRadius(420)
+          lc:SetIntensity(220000)
+          lc:SetAttenuationRadius(620)
           lc:SetLightColor({ R = 0.15, G = 0.62, B = 1.0, A = 1.0 }, true)
         elseif (rec.utilTicks or 0) > 0 then
-          lc:SetIntensity(7500)
-          lc:SetAttenuationRadius(520)
+          lc:SetIntensity(140000)
+          lc:SetAttenuationRadius(680)
           lc:SetLightColor({ R = 0.65, G = 0.88, B = 1.0, A = 1.0 }, true)
         elseif (rec.flashTicks or 0) > 0 then
           local fc = rec.flashColor or { 1.0, 0.55, 0.18 }
-          lc:SetIntensity(11000)
-          lc:SetAttenuationRadius(340)
+          lc:SetIntensity(180000)
+          lc:SetAttenuationRadius(520)
           lc:SetLightColor({ R = fc[1], G = fc[2], B = fc[3], A = 1.0 }, true)
         else
-          lc:SetIntensity(5200)
-          lc:SetAttenuationRadius(620)
+          lc:SetIntensity(95000)
+          lc:SetAttenuationRadius(760)
           lc:SetLightColor({ R = 0.92, G = 0.96, B = 1.0, A = 1.0 }, true)
         end
       end
@@ -471,74 +472,72 @@ function M.playCast(world, pid, kind, spell, tx, ty, tz)
   if kind == "lumos" then
     return
   end
+
+  if valid(rec.wand) then
+    pcall(function() rec.wand:SetActorHiddenInGame(false) end)
+  end
+
+  -- 1. ALWAYS trigger spell VFX & lighting FIRST (never blocked by an unloaded animation clip!)
+  rec.castsPlayed = (rec.castsPlayed or 0) + 1
   if kind == "utility" then
     rec.utilTicks = 18
-    if valid(rec.wand) then
-      pcall(function() rec.wand:SetActorHiddenInGame(false) end)
-    end
-    local utilClipPath = (rec.look and rec.look["cast.light.1"]) or (app.CAST_CLIPS.light and app.CAST_CLIPS.light[1])
-    if utilClipPath then
-      local clip = castClipCache[utilClipPath]
-      if not (clip and valid(clip)) then
-        clip = loadAsset(utilClipPath)
-        castClipCache[utilClipPath] = clip
-      end
-      if clip then
-        pcall(function()
-          local m = rec.head.SkeletalMeshComponent
-          m:SetAnimationMode(1)
-          m:PlayAnimation(clip, false)
-          m:SetPlayRate(0.75)
-          rec.playing, rec.playingAt, rec.rate = "cast:utility", nil, 0.75
-          rec.castTicks = 14
-        end)
-      end
-    end
     local lx, ly, lz = getWandWorldPos(rec)
-    spawnFlash(world, { X = lx, Y = ly, Z = lz }, 9000, 560, 0.65, 0.88, 1.0, 12)
-    rec.castsPlayed = (rec.castsPlayed or 0) + 1
-    ipc.log("peer " .. tostring(pid) .. " (" .. tostring(rec.name) .. ") utility [" .. tostring(spell) .. "]")
-    return
+    spawnFlash(world, { X = lx, Y = ly, Z = lz }, 160000, 720, 0.65, 0.88, 1.0, 12)
+  elseif kind == "protego" then
+    rec.protegoTicks = 24
+    local lx, ly, lz = getWandWorldPos(rec)
+    spawnFlash(world, { X = lx, Y = ly, Z = lz }, 240000, 620, 0.15, 0.62, 1.0, 16)
+  else
+    rec.flashTicks = 7
+    spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
   end
-  local list = {}
-  for i = 1, 8 do
-    local p = (rec.look and rec.look["cast." .. kind .. "." .. i]) or (app.CAST_CLIPS[kind] and app.CAST_CLIPS[kind][i])
-    if not p then break end
-    list[#list + 1] = p
-  end
-  if #list == 0 then return end
-  rec.castN = (rec.castN or 0) % #list + 1
-  local p = list[rec.castN]
-  local clip = castClipCache[p]
-  if not (clip and valid(clip)) then
-    clip = loadAsset(p)
-    castClipCache[p] = clip
-  end
-  if not clip then return end
-  local len = 0.85
-  pcall(function() len = clip.SequenceLength end)
-  local ok = pcall(function()
-    local m = rec.head.SkeletalMeshComponent
-    m:SetAnimationMode(1)
-    m:PlayAnimation(clip, false)
-    m:SetPlayRate(1.0)
-  end)
-  if ok then
-    rec.playing, rec.playingAt, rec.rate = "cast:" .. kind, nil, 1.0
-    rec.castTicks = math.max(3, math.ceil((tonumber(len) or 0.85) / TICK_DT))
-    rec.castsPlayed = (rec.castsPlayed or 0) + 1
-    if valid(rec.wand) then
-      pcall(function() rec.wand:SetActorHiddenInGame(false) end)
-      rec.wandTicks = math.ceil(8.0 / TICK_DT)
+
+  -- 2. Play matching cast animation (with fallback to light cast clip if heavy/protego clip isn't loaded yet)
+  local clip = nil
+  local tryKinds = (kind == "utility") and { "light" } or { kind, "light" }
+  for _, k in ipairs(tryKinds) do
+    local list = {}
+    for i = 1, 8 do
+      local p = (rec.look and rec.look["cast." .. k .. "." .. i]) or (app.CAST_CLIPS[k] and app.CAST_CLIPS[k][i])
+      if not p then break end
+      list[#list + 1] = p
     end
-    if kind == "protego" then
-      rec.protegoTicks = 21
-    else
-      rec.flashTicks = 6
-      spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
+    if #list > 0 then
+      rec.castN = (rec.castN or 0) % #list + 1
+      for offset = 0, #list - 1 do
+        local idx = ((rec.castN + offset - 1) % #list) + 1
+        local p = list[idx]
+        local c = castClipCache[p]
+        if not (c and valid(c)) then
+          c = loadAsset(p)
+          castClipCache[p] = c
+        end
+        if c and valid(c) then
+          clip = c
+          break
+        end
+      end
     end
-    ipc.log("peer " .. tostring(pid) .. " (" .. tostring(rec.name) .. ") cast " .. tostring(kind) .. " [" .. tostring(spell) .. "]")
+    if clip then break end
   end
+
+  if clip then
+    local len = 0.75
+    pcall(function() len = clip.SequenceLength end)
+    local rate = (kind == "utility") and 0.75 or 1.0
+    local ok = pcall(function()
+      local m = rec.head.SkeletalMeshComponent
+      m:SetAnimationMode(1)
+      m:PlayAnimation(clip, false)
+      m:SetPlayRate(rate)
+    end)
+    if ok then
+      rec.playing, rec.playingAt, rec.rate = "cast:" .. tostring(kind), nil, rate
+      rec.castTicks = math.max(5, math.ceil((tonumber(len) or 0.75) / (TICK_DT * rate)))
+    end
+  end
+
+  ipc.log("peer " .. tostring(pid) .. " (" .. tostring(rec.name) .. ") cast " .. tostring(kind) .. " [" .. tostring(spell) .. "]")
 end
 
 local function buildPeer(pid, pdata, world, fallbackLookText)

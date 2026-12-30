@@ -420,12 +420,37 @@ local function readCameraInfo(pc, pawn)
   return cam
 end
 
+local function normalizeSpellName(raw)
+  local s = tostring(raw or ""):gsub("[^%w_%.]", "_")
+  s = s:gsub("^BP_", ""):gsub("SpellTool_C$", ""):gsub("Spell_C$", ""):gsub("_C$", "")
+  return s:sub(1, 64)
+end
+
+local function spellNameFromObj(obj)
+  if not valid(obj) then return "" end
+  local name = ""
+  pcall(function()
+    if obj.DatabaseName then
+      local db = obj.DatabaseName:ToString()
+      if db and db ~= "" and db ~= "None" then name = db end
+    end
+  end)
+  if name == "" then
+    pcall(function() name = obj:GetClass():GetFName():ToString() end)
+  end
+  if name == "" then
+    pcall(function() name = obj:GetFName():ToString() end)
+  end
+  return normalizeSpellName(name)
+end
+
 local lastCastKey = ""
 local function emitCast(kind, what)
   local now = os.clock()
-  local clean = tostring(what or ""):gsub("[^%w_%.]", "_"):sub(1, 64)
+  local clean = normalizeSpellName(what)
+  if clean == "" then clean = tostring(kind) end
   local key = tostring(kind) .. ":" .. clean
-  local minGap = (key == lastCastKey) and 0.18 or 0.06
+  local minGap = (key == lastCastKey) and 0.18 or 0.05
   if now - lastCastTime < minGap then return end
   lastCastTime = now
   lastCastKey = key
@@ -451,7 +476,7 @@ local function emitCast(kind, what)
     "local.cast",
     string.format("seq=%d\nkind=%s\nspell=%s\ntx=%.1f\nty=%.1f\ntz=%.1f\n", castSeq, kind, clean, tx, ty, tz)
   )
-  if M.castsSent <= 40 then
+  if M.castsSent <= 60 then
     ipc.log("cast sent #" .. castSeq .. ": " .. kind .. " (" .. clean .. ")")
   end
 end
@@ -500,10 +525,13 @@ function M.ensureWandHooks(pawn)
 
   local targets = {
     { path .. ":OnSpellCasted", "cast" },
-    { path .. ":OnSpell_Pressed", "press" },
     { path .. ":CastSpell", "cast" },
+    { path .. ":CastActiveSpell", "cast" },
+    { path .. ":ActivateSpell", "cast" },
+    { path .. ":OnSpell_Pressed", "press" },
     { path .. ":OnProtego_Pressed", "protego" },
     { path .. ":CastProtego", "protego" },
+    { path .. ":ProtegoStart", "protego" },
   }
   for _, entry in ipairs(targets) do
     local target, role = entry[1], entry[2]
@@ -516,32 +544,54 @@ function M.ensureWandHooks(pawn)
         local what = ""
         pcall(function()
           local v = a1 and a1:get()
-          if type(v) == "userdata" and v.GetClass then
-            what = v:GetClass():GetFName():ToString()
+          if type(v) == "userdata" then
+            what = spellNameFromObj(v)
           elseif v ~= nil then
-            what = tostring(v)
+            what = normalizeSpellName(v)
           end
         end)
-        if role == "press" then
-          local activeName = ""
+        if what == "" or what == "None" or what == "false" or what == "true" then
           pcall(function()
             local st = self:get():GetActiveSpellTool()
-            if valid(st) then
-              if st.DatabaseName then
-                local db = st.DatabaseName:ToString()
-                if db and db ~= "" and db ~= "None" then activeName = db end
-              end
-              if activeName == "" then activeName = st:GetClass():GetFName():ToString() end
-            end
+            if valid(st) then what = spellNameFromObj(st) end
           end)
-          local name = (activeName ~= "") and activeName or what
-          emitCast(kindOfCast(name), name)
-        else
+        end
+        if what ~= "" then
           emitCast(kindOfCast(what), what)
         end
       end)
     end)
     if ok then ipc.log("wand hook " .. target .. ": ok") end
+  end
+
+  -- Also hook USpellTool base methods so slotted diamond spells (Incendio, Accio, Levioso, Confringo, Protego, etc.) ALWAYS fire with exact names!
+  local spellToolBase = "/Script/Phoenix.SpellTool"
+  for _, fn in ipairs({ "FireSpell", "StartSpell", "ActivateSpell", "Prep", "CastSpell", "OnCastSpell" }) do
+    local target = spellToolBase .. ":" .. fn
+    local ok = pcall(function()
+      RegisterHook(target, function(self)
+        local st = nil
+        pcall(function() st = self:get() end)
+        if not valid(st) then return end
+        local isLocal = false
+        pcall(function()
+          local owner = st.GetOwner and st:GetOwner() or nil
+          if valid(owner) and owner:GetAddress() == toolSetPawn then isLocal = true end
+        end)
+        if not isLocal then
+          pcall(function()
+            local wt = st.WandTool or (st.GetWandTool and st:GetWandTool())
+            if valid(wt) and wt:GetAddress() == castWandAt then isLocal = true end
+          end)
+        end
+        if not isLocal then return end
+        local sname = spellNameFromObj(st)
+        if sname ~= "" and sname ~= "SpellTool" then
+          emitCast(kindOfCast(sname), sname)
+        end
+      end)
+    end)
+    if ok then ipc.log("spelltool hook " .. target .. ": ok") end
   end
 end
 
