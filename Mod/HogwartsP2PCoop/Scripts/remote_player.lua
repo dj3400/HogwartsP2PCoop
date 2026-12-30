@@ -9,17 +9,12 @@ local M = {}
 local function valid(o) return o ~= nil and o:IsValid() end
 local SMA_PATH = "/Script/Engine.SkeletalMeshActor"
 local PL_PATH  = "/Script/Engine.PointLight"
-local STATIC_PATH = "/Script/Engine.StaticMeshActor"
-local TEXT_PATH   = "/Script/Engine.TextRenderActor"
-local SPHERE_PATH = "/Engine/BasicShapes/Sphere.Sphere"
-local TICK_DT  = 0.0167 -- ~60 Hz
-local MISS_LIMIT = 180  -- 180 ticks (~3 seconds) before despawning a missing peer
+local TICK_DT  = 0.0333 -- ~30 Hz (safe, smooth, zero UE4SS queue overflow)
+local MISS_LIMIT = 90   -- 90 ticks (~3 seconds) before despawning a missing peer
 
 local assetCache = {}
 local smaClassCache = nil
 local plClassCache = nil
-local staticClassCache = nil
-local textClassCache = nil
 
 local WAND_SOCKET_CANDIDATES = {
   "RightHandAttach", "SKT_RightHand", "WandSocket", "Wand_Socket",
@@ -48,18 +43,6 @@ local function getPointLightClass()
   if valid(plClassCache) then return plClassCache end
   plClassCache = StaticFindObject(PL_PATH)
   return plClassCache
-end
-
-local function getStaticMeshActorClass()
-  if valid(staticClassCache) then return staticClassCache end
-  staticClassCache = StaticFindObject(STATIC_PATH)
-  return staticClassCache
-end
-
-local function getTextRenderActorClass()
-  if valid(textClassCache) then return textClassCache end
-  textClassCache = StaticFindObject(TEXT_PATH)
-  return textClassCache
 end
 
 local function skeletonOf(o)
@@ -182,105 +165,8 @@ local function isShown(a)
   return ok
 end
 
--- ===== Overhead Player Name & Health Bar (TextRenderActor) =====
-local function spawnTextActor(world, loc, worldSize, r, g, b)
-  local trClass = getTextRenderActorClass()
-  if not valid(trClass) then return nil end
-  local a = nil
-  pcall(function()
-    a = world:SpawnActor(trClass, loc, { Pitch = 0, Yaw = 0, Roll = 0 })
-    if valid(a) then
-      pcall(function() a:SetActorEnableCollision(false) end)
-      pcall(function() a:SetActorHiddenInGame(false) end)
-      local rc = a.RootComponent
-      if valid(rc) then pcall(function() rc:SetMobility(2) end) end
-      local tc = a.TextRender
-      if valid(tc) then
-        pcall(function() tc:SetMobility(2) end)
-        pcall(function() tc:SetHorizontalAlignment(1) end) -- Center
-        pcall(function() tc:SetVerticalAlignment(1) end)   -- Center
-        pcall(function() tc:SetWorldSize(worldSize) end)
-        pcall(function() tc:SetTextRenderColor({ R = r, G = g, B = b, A = 255 }) end)
-        pcall(function() tc:SetVisibility(true, true) end)
-        pcall(function() tc:SetHiddenInGame(false) end)
-      end
-    end
-  end)
-  return valid(a) and a or nil
-end
-
-local function setTextActorText(actor, text, r, g, b)
-  if not valid(actor) then return end
-  pcall(function()
-    local tc = actor.TextRender
-    if not valid(tc) then return end
-    if tc.K2_SetText then
-      tc:K2_SetText(FText(text))
-    elseif tc.SetText then
-      tc:SetText(FText(text))
-    end
-    if r and g and b then
-      tc:SetTextRenderColor({ R = r, G = g, B = b, A = 255 })
-    end
-  end)
-end
-
-local function formatHealthBar(hp, maxHp)
-  local m = math.max(1, math.floor((maxHp or 100) + 0.5))
-  local h = math.max(0, math.min(m, math.floor((hp or 0) + 0.5)))
-  local ratio = h / m
-  local filled = math.max(0, math.min(10, math.floor(ratio * 10 + 0.5)))
-  local bar = "[" .. string.rep("=", filled) .. string.rep("-", 10 - filled) .. "] " .. h .. "/" .. m .. " HP"
-  if ratio > 0.6 then
-    return bar, 75, 235, 130
-  elseif ratio > 0.3 then
-    return bar, 250, 190, 45
-  else
-    return bar, 245, 75, 85
-  end
-end
-
-local function updateOverheadLabels(world, rec, camPos)
-  if not (valid(world) and rec and rec.pos) then return end
-  local namePos = { X = rec.pos.X, Y = rec.pos.Y, Z = rec.pos.Z + 224.0 }
-  local hpPos = { X = rec.pos.X, Y = rec.pos.Y, Z = rec.pos.Z + 204.0 }
-
-  if not valid(rec.nameLabel) then
-    rec.nameLabel = spawnTextActor(world, namePos, 17.5, 255, 215, 95)
-    rec.lastNameText = nil
-  end
-  if not valid(rec.hpLabel) then
-    rec.hpLabel = spawnTextActor(world, hpPos, 13.0, 75, 235, 130)
-    rec.lastHpText = nil
-  end
-
-  local yaw = 0.0
-  if camPos then
-    yaw = math.deg(math.atan2((camPos.Y or 0) - rec.pos.Y, (camPos.X or 0) - rec.pos.X))
-  end
-  local rot = { Pitch = 0, Yaw = yaw, Roll = 0 }
-
-  if valid(rec.nameLabel) then
-    setActorTransform(rec.nameLabel, namePos, rot)
-    local displayName = tostring(rec.name or ("Wizard" .. tostring(rec.pid)))
-    if displayName ~= rec.lastNameText then
-      rec.lastNameText = displayName
-      setTextActorText(rec.nameLabel, displayName, 255, 215, 95)
-    end
-  end
-
-  if valid(rec.hpLabel) then
-    setActorTransform(rec.hpLabel, hpPos, rot)
-    local hpText, r, g, b = formatHealthBar(rec.hp or 100, rec.maxHp or 100)
-    if hpText ~= rec.lastHpText then
-      rec.lastHpText = hpText
-      setTextActorText(rec.hpLabel, hpText, r, g, b)
-    end
-  end
-end
-
--- ===== Visual Spell Lights & 3D Glowing Spell Bolts =====
-local activeBolts = {} -- { light, orb, x, y, z, vx, vy, vz, ticks }
+-- ===== Visual Spell Lights & Flying Spell Bolts (100% PointLight-only, crash-proof!) =====
+local activeBolts = {} -- { light, x, y, z, vx, vy, vz, ticks }
 
 local function spellColorFor(kind, spell)
   local l = tostring(spell or ""):lower()
@@ -321,30 +207,6 @@ local function spawnLightActor(world, loc, intensity, radius, r, g, b)
   return valid(a) and a or nil
 end
 
-local function spawnOrbActor(world, loc, scale)
-  local stClass = getStaticMeshActorClass()
-  local sphere = loadAsset(SPHERE_PATH)
-  if not (valid(stClass) and valid(sphere)) then return nil end
-  local a = nil
-  pcall(function()
-    a = world:SpawnActor(stClass, loc, { Pitch = 0, Yaw = 0, Roll = 0 })
-    if valid(a) then
-      pcall(function() a:SetActorEnableCollision(false) end)
-      pcall(function() a:SetActorHiddenInGame(false) end)
-      local smc = a.StaticMeshComponent
-      if valid(smc) then
-        pcall(function() smc:SetMobility(2) end)
-        pcall(function() smc:SetStaticMesh(sphere) end)
-        pcall(function() smc:SetCollisionEnabled(0) end)
-        pcall(function() smc:SetVisibility(true, true) end)
-        pcall(function() smc:SetHiddenInGame(false) end)
-      end
-      pcall(function() a:SetActorScale3D({ X = scale, Y = scale, Z = scale }) end)
-    end
-  end)
-  return valid(a) and a or nil
-end
-
 local function getWandWorldPos(rec)
   if rec and valid(rec.head) and rec.wandSocket then
     local sloc = nil
@@ -375,10 +237,9 @@ local function spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
 
   local r, g, b = spellColorFor(kind, spell)
   local loc = { X = ox, Y = oy, Z = oz }
-  local light = spawnLightActor(world, loc, (kind == "heavy") and 14000 or 8500, 300, r, g, b)
-  local orb = spawnOrbActor(world, loc, (kind == "heavy") and 0.24 or 0.15)
-  if light or orb then
-    activeBolts[#activeBolts + 1] = { light = light, orb = orb, x = ox, y = oy, z = oz, vx = vx, vy = vy, vz = vz, ticks = 42 }
+  local light = spawnLightActor(world, loc, (kind == "heavy") and 16000 or 9500, 320, r, g, b)
+  if light then
+    activeBolts[#activeBolts + 1] = { light = light, x = ox, y = oy, z = oz, vx = vx, vy = vy, vz = vz, ticks = 21 }
   end
 end
 
@@ -386,18 +247,14 @@ local function stepBolts()
   for i = #activeBolts, 1, -1 do
     local b = activeBolts[i]
     b.ticks = b.ticks - 1
-    if b.ticks <= 0 or (not valid(b.light) and not valid(b.orb)) then
+    if b.ticks <= 0 or not valid(b.light) then
       pcall(function() if valid(b.light) then b.light:K2_DestroyActor() end end)
-      pcall(function() if valid(b.orb) then b.orb:K2_DestroyActor() end end)
       table.remove(activeBolts, i)
     else
       b.x = b.x + b.vx * TICK_DT
       b.y = b.y + b.vy * TICK_DT
       b.z = b.z + b.vz * TICK_DT
-      local loc = { X = b.x, Y = b.y, Z = b.z }
-      local rot = { Pitch = 0, Yaw = 0, Roll = 0 }
-      if valid(b.light) then setActorTransform(b.light, loc, rot) end
-      if valid(b.orb) then setActorTransform(b.orb, loc, rot) end
+      setActorTransform(b.light, { X = b.x, Y = b.y, Z = b.z }, { Pitch = 0, Yaw = 0, Roll = 0 })
     end
   end
 end
@@ -405,7 +262,6 @@ end
 local function clearBolts()
   for _, b in ipairs(activeBolts) do
     pcall(function() if valid(b.light) then b.light:K2_DestroyActor() end end)
-    pcall(function() if valid(b.orb) then b.orb:K2_DestroyActor() end end)
   end
   activeBolts = {}
 end
@@ -420,11 +276,9 @@ local function clearPeer(rec)
   end
   pcall(function() if valid(rec.wand) then rec.wand:K2_DestroyActor() end end)
   pcall(function() if valid(rec.wandLight) then rec.wandLight:K2_DestroyActor() end end)
-  pcall(function() if valid(rec.nameLabel) then rec.nameLabel:K2_DestroyActor() end end)
-  pcall(function() if valid(rec.hpLabel) then rec.hpLabel:K2_DestroyActor() end end)
   pcall(function() if valid(rec.head) then rec.head:K2_DestroyActor() end end)
-  rec.extras, rec.wand, rec.wandLight, rec.nameLabel, rec.hpLabel, rec.head, rec.ready = {}, nil, nil, nil, nil, nil, false
-  rec.wandSocket, rec.wandManual, rec.lastNameText, rec.lastHpText = nil, false, nil, nil
+  rec.extras, rec.wand, rec.wandLight, rec.head, rec.ready = {}, nil, nil, nil, false
+  rec.wandSocket, rec.wandManual = nil, false
 end
 
 local function clipFor(rec, kind)
@@ -531,10 +385,9 @@ function M.playCast(world, pid, kind, spell, tx, ty, tz)
     return
   end
   if kind == "utility" then
-    rec.utilTicks = 30
+    rec.utilTicks = 15
     if valid(rec.wand) then
       pcall(function() rec.wand:SetActorHiddenInGame(false) end)
-      rec.wandTicks = math.ceil(5.0 / TICK_DT)
     end
     rec.castsPlayed = (rec.castsPlayed or 0) + 1
     ipc.log("peer " .. tostring(pid) .. " (" .. tostring(rec.name) .. ") utility [" .. tostring(spell) .. "]")
@@ -572,9 +425,9 @@ function M.playCast(world, pid, kind, spell, tx, ty, tz)
       rec.wandTicks = math.ceil(8.0 / TICK_DT)
     end
     if kind == "protego" then
-      rec.protegoTicks = 42
+      rec.protegoTicks = 21
     else
-      rec.flashTicks = 12
+      rec.flashTicks = 6
       spawnSpellBolt(world, rec, kind, spell, tx, ty, tz)
     end
     ipc.log("peer " .. tostring(pid) .. " (" .. tostring(rec.name) .. ") cast " .. tostring(kind) .. " [" .. tostring(spell) .. "]")
@@ -747,9 +600,9 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         local cur = rec.pos or { X = pdata.x, Y = pdata.y, Z = pdata.z }
         local dx, dy, dz = pdata.x - cur.X, pdata.y - cur.Y, pdata.z - cur.Z
         local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-        local alpha = (dist > 1800) and 1.0 or 0.34
+        local alpha = (dist > 1800) and 1.0 or 0.45
         rec.pos = { X = cur.X + dx * alpha, Y = cur.Y + dy * alpha, Z = cur.Z + dz * alpha }
-        rec.yaw = (dist > 1800) and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.38)
+        rec.yaw = (dist > 1800) and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.48)
         setActorTransform(rec.head, rec.pos, { Pitch = pdata.pitch or 0, Yaw = rec.yaw, Roll = pdata.roll or 0 })
 
         -- Keep wand visible in hand (and update manual hand offset if no socket matched)
@@ -768,7 +621,6 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         if (rec.utilTicks or 0) > 0 then rec.utilTicks = rec.utilTicks - 1 end
         if (rec.flashTicks or 0) > 0 then rec.flashTicks = rec.flashTicks - 1 end
         updateWandLight(world, rec)
-        updateOverheadLabels(world, rec, camPos)
 
         local c = castsMap and castsMap[pdata.pid]
         if c and c.seq and c.seq ~= (rec.lastCastSeq or 0) then
@@ -781,7 +633,7 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         if (rec.castTicks or 0) > 0 then
           rec.castTicks = rec.castTicks - 1
           -- Allow snappy transition back to sprint/run near the end of a cast animation
-          if rec.castTicks == 0 or (sp > 280 and rec.castTicks < 16) then
+          if rec.castTicks == 0 or (sp > 280 and rec.castTicks < 8) then
             rec.castTicks = 0
             rec.playing = nil
           end

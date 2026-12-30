@@ -202,7 +202,10 @@ if not ipc.isOverlayAlive() then
   launchOverlayProcess(true)
 end
 
-LoopAsync(16, function()
+local tickPending = false
+LoopAsync(33, function()
+  if tickPending then return false end
+  tickPending = true
   ExecuteInGameThread(function()
     pcall(function()
       tickCount = tickCount + 1
@@ -220,7 +223,7 @@ LoopAsync(16, function()
           })
           ipc.log("Left playable world (menu/loading) - cleared remote peers")
         end
-        if tickCount % 60 == 0 then
+        if tickCount % 30 == 0 then
           writeModStatus(nil)
         end
         return
@@ -243,24 +246,17 @@ LoopAsync(16, function()
         ipc.log("Player entered playable world! Level=" .. tostring(world:GetFName():ToString()))
       end
 
-      -- 1. Export local player state (20 Hz)
-      local state = sync.readLocalState(pawn, os.clock())
+      -- 1. Export local player state & camera (30 Hz)
+      local state = sync.readLocalState(pawn, os.clock(), pcCache)
       sync.writeLocalState(state)
 
       -- 2. Read remote peers, casts, and co-op damage from P2P daemon (zero-flicker!)
       local meta, peerList = ipc.readPeersState()
       if meta then lastMeta = meta end
       local castsMap = ipc.readPeersCasts()
-      local camPos = { X = state.x, Y = state.y, Z = state.z + 160.0 }
-      pcall(function()
-        if valid(pcCache) and valid(pcCache.PlayerCameraManager) then
-          local cl = pcCache.PlayerCameraManager:GetCameraLocation()
-          if cl then camPos = { X = cl.X, Y = cl.Y, Z = cl.Z } end
-        end
-      end)
-      remote.syncTick(world, peerList, castsMap, lastLookText, os.time(), camPos)
+      remote.syncTick(world, peerList, castsMap, lastLookText, os.time())
 
-      if tickCount % 8 == 0 then
+      if tickCount % 5 == 0 then
         local dmgMap = ipc.readPeersDmg()
         if dmgMap then sync.processIncomingDamage(pawn, dmgMap) end
         local revMap = ipc.readPeersRevive()
@@ -275,7 +271,7 @@ LoopAsync(16, function()
       end
 
       -- 3. Slow periodic tasks (~1 Hz)
-      if tickCount % 60 == 0 then
+      if tickCount % 30 == 0 then
         local now = os.time()
         pcall(sync.ensureWandHooks, pawn)
         if (not lastLookText) or (now - lastLookCheck >= 5) then
@@ -294,6 +290,7 @@ LoopAsync(16, function()
         writeModStatus(state)
       end
     end)
+    tickPending = false
   end)
   return false
 end)

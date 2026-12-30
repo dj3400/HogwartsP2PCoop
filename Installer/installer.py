@@ -310,11 +310,12 @@ def install_mod(
                 ini_text = ini_path.read_text(encoding="utf-8", errors="replace")
                 ini_text = re.sub(r"(?m)^ModsFolderPath\s*=.*$", "ModsFolderPath =", ini_text)
                 ini_text = re.sub(r"(?m)^EnableHotReloadSystem\s*=.*$", "EnableHotReloadSystem = 0", ini_text)
-                # Required for Hogwarts Legacy (UE 4.27) so UE4SS 3.0.1 does not fail PS EngineVersion scan!
+                # Required for Hogwarts Legacy (UE 4.27) so UE4SS 3.0.1 does not fail PS EngineVersion scan or crash on streaming!
                 ini_text = re.sub(r"(?m)^MajorVersion\s*=.*$", "MajorVersion = 4", ini_text)
                 ini_text = re.sub(r"(?m)^MinorVersion\s*=.*$", "MinorVersion = 27", ini_text)
+                ini_text = re.sub(r"(?m)^bUseUObjectArrayCache\s*=.*$", "bUseUObjectArrayCache = false", ini_text)
                 ini_path.write_text(ini_text, encoding="utf-8")
-                emit("  Configured UE4SS-settings.ini (EngineVersion = 4.27, default Win64\\Mods)")
+                emit("  Configured UE4SS-settings.ini (EngineVersion = 4.27, bUseUObjectArrayCache = false)")
 
             dwm_off = win64 / "dwmapi.dll.melty-off"
             dwm_on = win64 / "dwmapi.dll"

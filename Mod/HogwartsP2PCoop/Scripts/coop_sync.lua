@@ -374,44 +374,50 @@ end
 
 local lastAimTarget = nil
 
-local function computeCameraAimTarget(pawn)
-  local tx, ty, tz = 0, 0, 0
-  local ok = false
+local function readCameraInfo(pc, pawn)
+  local cam = { ok = 0, x = 0, y = 0, z = 0, pitch = 0, yaw = 0, roll = 0, fov = 90.0 }
   pcall(function()
-    local pc = FindFirstOf("PlayerController")
     if valid(pc) and valid(pc.PlayerCameraManager) then
-      local camLoc = pc.PlayerCameraManager:GetCameraLocation()
-      local camRot = pc.PlayerCameraManager:GetCameraRotation()
+      local cm = pc.PlayerCameraManager
+      local camLoc = cm:GetCameraLocation()
+      local camRot = cm:GetCameraRotation()
       if camLoc and camRot then
-        local pitchRad = math.rad(camRot.Pitch or 0)
-        local yawRad = math.rad(camRot.Yaw or 0)
-        local cp = math.cos(pitchRad)
-        local dx = cp * math.cos(yawRad)
-        local dy = cp * math.sin(yawRad)
-        local dz = math.sin(pitchRad)
-        tx = camLoc.X + dx * 1800.0
-        ty = camLoc.Y + dy * 1800.0
-        tz = camLoc.Z + dz * 1800.0
-        ok = true
+        cam.ok = 1
+        cam.x, cam.y, cam.z = camLoc.X, camLoc.Y, camLoc.Z
+        cam.pitch, cam.yaw, cam.roll = camRot.Pitch or 0, camRot.Yaw or 0, camRot.Roll or 0
+        pcall(function()
+          if cm.GetFOVAngle then
+            local f = tonumber(cm:GetFOVAngle())
+            if f and f >= 30 and f <= 150 then cam.fov = f end
+          end
+        end)
       end
     end
   end)
-  if ok then return tx, ty, tz end
-  if valid(pawn) then
+  if cam.ok == 1 then
+    local pitchRad = math.rad(cam.pitch)
+    local yawRad = math.rad(cam.yaw)
+    local cp = math.cos(pitchRad)
+    lastAimTarget = {
+      x = cam.x + cp * math.cos(yawRad) * 1800.0,
+      y = cam.y + cp * math.sin(yawRad) * 1800.0,
+      z = cam.z + math.sin(pitchRad) * 1800.0,
+    }
+  elseif valid(pawn) then
     pcall(function()
       local l = pawn:K2_GetActorLocation()
       local r = pawn:K2_GetActorRotation()
       if l and r then
         local yawRad = math.rad(r.Yaw or 0)
-        tx = l.X + math.cos(yawRad) * 1500.0
-        ty = l.Y + math.sin(yawRad) * 1500.0
-        tz = l.Z + 40.0
-        ok = true
+        lastAimTarget = {
+          x = l.X + math.cos(yawRad) * 1500.0,
+          y = l.Y + math.sin(yawRad) * 1500.0,
+          z = l.Z + 40.0,
+        }
       end
     end)
   end
-  if ok then return tx, ty, tz end
-  return 0, 0, 0
+  return cam
 end
 
 local function emitCast(kind, what)
@@ -534,7 +540,7 @@ function M.ensureWandHooks(pawn)
   end
 end
 
-function M.readLocalState(pawn, now)
+function M.readLocalState(pawn, now, pc)
   local s = {
     x = 0, y = 0, z = 0,
     pitch = 0, yaw = 0, roll = 0,
@@ -544,6 +550,7 @@ function M.readLocalState(pawn, now)
     in_world = 0,
     level = "", quest = "",
     enemy_ok = 0, enemy_x = 0, enemy_y = 0, enemy_z = 0,
+    cam_ok = 0, cam_x = 0, cam_y = 0, cam_z = 0, cam_pitch = 0, cam_yaw = 0, cam_roll = 0, cam_fov = 90.0,
   }
   if not valid(pawn) then return s end
 
@@ -605,10 +612,10 @@ function M.readLocalState(pawn, now)
     s.enemy_x, s.enemy_y, s.enemy_z = enemy.x, enemy.y, enemy.z
   end
 
-  local ax, ay, az = computeCameraAimTarget(pawn)
-  if math.abs(ax) + math.abs(ay) > 1.0 then
-    lastAimTarget = { x = ax, y = ay, z = az }
-  end
+  local cam = readCameraInfo(pc, pawn)
+  s.cam_ok = cam.ok
+  s.cam_x, s.cam_y, s.cam_z = cam.x, cam.y, cam.z
+  s.cam_pitch, s.cam_yaw, s.cam_roll, s.cam_fov = cam.pitch, cam.yaw, cam.roll, cam.fov
 
   s.in_world = 1
   return s
@@ -620,10 +627,13 @@ function M.writeLocalState(s)
     string.format(
       "x=%.1f\ny=%.1f\nz=%.1f\npitch=%.1f\nyaw=%.1f\nroll=%.1f\n"
         .. "speed=%.1f\nvz=%.1f\nmode=%d\nflying=%d\nlumos=%d\nhp=%.1f\nalive=%d\n"
-        .. "in_world=%d\nlevel=%s\nquest=%s\nenemy_ok=%d\nenemy_x=%.1f\nenemy_y=%.1f\nenemy_z=%.1f\n",
+        .. "in_world=%d\nlevel=%s\nquest=%s\nenemy_ok=%d\nenemy_x=%.1f\nenemy_y=%.1f\nenemy_z=%.1f\n"
+        .. "cam_ok=%d\ncam_x=%.1f\ncam_y=%.1f\ncam_z=%.1f\ncam_pitch=%.2f\ncam_yaw=%.2f\ncam_roll=%.2f\ncam_fov=%.1f\n",
       s.x, s.y, s.z, s.pitch, s.yaw, s.roll,
       s.speed, s.vz, s.mode, s.flying, s.lumos, s.hp, s.alive,
-      s.in_world, s.level, s.quest, s.enemy_ok, s.enemy_x, s.enemy_y, s.enemy_z
+      s.in_world, s.level, s.quest, s.enemy_ok, s.enemy_x, s.enemy_y, s.enemy_z,
+      s.cam_ok or 0, s.cam_x or 0, s.cam_y or 0, s.cam_z or 0,
+      s.cam_pitch or 0, s.cam_yaw or 0, s.cam_roll or 0, s.cam_fov or 90.0
     )
   )
 end

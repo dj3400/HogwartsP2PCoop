@@ -13,6 +13,7 @@ import argparse
 import ctypes
 import ipaddress
 import json
+import math
 import os
 import socket
 import subprocess
@@ -37,15 +38,23 @@ from p2p_daemon import (  # noqa: E402
     discover_lan_hosts,
     get_lan_ip,
     get_local_ipv4_addresses,
+    read_kv_file,
 )
 
 VK_F8 = 0x77
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_SHOWWINDOW = 0x0040
+SWP_NOACTIVATE = 0x0010
 HWND_TOPMOST = -1
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
 ERROR_ALREADY_EXISTS = 183
 MUTEX_NAME = "Global\\HogwartsP2PCoopOverlayMutex"
+HUD_TRANSPARENT_KEY = "#010101"
 
 COLORS = {
     "bg": "#11131a",
@@ -329,13 +338,19 @@ class SessionManager:
 
         peers_list = []
         for pid, p in sorted(list(daemon.peers.items())):
+            s = p.state
             peers_list.append(
                 {
                     "pid": pid,
                     "name": p.name,
                     "rtt_ms": round(p.rtt_ms, 0),
-                    "in_world": bool(p.state.get("in_world", 0)),
+                    "in_world": bool(s.get("in_world", 0)),
                     "is_ghost": bool(p.is_ghost),
+                    "x": float(s.get("x", 0.0)),
+                    "y": float(s.get("y", 0.0)),
+                    "z": float(s.get("z", 0.0)),
+                    "hp": float(s.get("hp", 100.0)),
+                    "alive": int(s.get("alive", 1)),
                 }
             )
 
@@ -363,6 +378,194 @@ class SessionManager:
             "packets_rx": daemon.packets_rx,
             "error": error,
         }
+
+
+def project_world_to_screen(
+    world_pos: Tuple[float, float, float],
+    cam_pos: Tuple[float, float, float],
+    cam_rot: Tuple[float, float, float],
+    fov_deg: float,
+    screen_w: int,
+    screen_h: int,
+) -> Optional[Tuple[float, float, float]]:
+    """
+    Project a UE4 world position (X forward, Y right, Z up) to 2D screen coordinates.
+    Returns (sx, sy, dist_meters) or None if behind camera or off-screen.
+    """
+    dx = world_pos[0] - cam_pos[0]
+    dy = world_pos[1] - cam_pos[1]
+    dz = world_pos[2] - cam_pos[2]
+
+    pitch = math.radians(cam_rot[0])
+    yaw = math.radians(cam_rot[1])
+    roll = math.radians(cam_rot[2])
+
+    sp, cp = math.sin(pitch), math.cos(pitch)
+    sy, cy = math.sin(yaw), math.cos(yaw)
+    sr, cr = math.sin(roll), math.cos(roll)
+
+    fx, fy, fz = cp * cy, cp * sy, sp
+    rx, ry, rz = sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp
+    ux, uy, uz = -(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp
+
+    depth = dx * fx + dy * fy + dz * fz
+    if depth <= 25.0 or depth > 12000.0:
+        return None
+
+    right = dx * rx + dy * ry + dz * rz
+    up = dx * ux + dy * uy + dz * uz
+
+    tan_half = math.tan(math.radians(max(40.0, min(140.0, fov_deg)) * 0.5))
+    if tan_half <= 1e-4 or screen_w <= 0 or screen_h <= 0:
+        return None
+
+    ndc_x = right / (depth * tan_half)
+    ndc_y = up / (depth * tan_half * (screen_h / screen_w))
+    if abs(ndc_x) > 1.15 or abs(ndc_y) > 1.15:
+        return None
+
+    sx = (screen_w * 0.5) * (1.0 + ndc_x)
+    sy = (screen_h * 0.5) * (1.0 - ndc_y)
+    dist_m = math.sqrt(dx * dx + dy * dy + dz * dz) / 100.0
+    return sx, sy, dist_m
+
+
+class NameplateHUD:
+    """
+    100% crash-proof, click-through transparent Win32 overlay that draws each
+    remote player's Name + Health Bar floating right above their head.
+    Runs in Python outside Hogwarts Legacy (zero FText / UE4SS crash risk!).
+    """
+
+    def __init__(self, root: tk.Tk, manager: SessionManager) -> None:
+        self.root = root
+        self.manager = manager
+        self.max_hp_by_pid: Dict[int, float] = {}
+        self.visible = False
+        self.sw = root.winfo_screenwidth()
+        self.sh = root.winfo_screenheight()
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=HUD_TRANSPARENT_KEY)
+        if sys.platform == "win32":
+            try:
+                self.win.attributes("-transparentcolor", HUD_TRANSPARENT_KEY)
+            except Exception:
+                pass
+        self.win.geometry(f"{self.sw}x{self.sh}+0+0")
+
+        self.canvas = tk.Canvas(
+            self.win,
+            width=self.sw,
+            height=self.sh,
+            bg=HUD_TRANSPARENT_KEY,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self.win.update_idletasks()
+        self._apply_click_through()
+        self.win.withdraw()
+
+    def _apply_click_through(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = self.win.winfo_id()
+            parent = user32.GetParent(hwnd) or hwnd
+            style = user32.GetWindowLongW(parent, GWL_EXSTYLE)
+            style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            user32.SetWindowLongW(parent, GWL_EXSTYLE, style)
+        except Exception:
+            pass
+
+    def _read_local_camera(self) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float], float]]:
+        kv = read_kv_file(self.manager.ipc_dir / "local.state")
+        if not kv or kv.get("in_world") != "1" or kv.get("cam_ok") != "1":
+            return None
+        try:
+            pos = (float(kv["cam_x"]), float(kv["cam_y"]), float(kv["cam_z"]))
+            rot = (float(kv["cam_pitch"]), float(kv["cam_yaw"]), float(kv["cam_roll"]))
+            fov = float(kv.get("cam_fov", "90.0") or "90.0")
+            return pos, rot, fov
+        except (KeyError, ValueError):
+            return None
+
+    def update(self) -> None:
+        snap = self.manager.get_snapshot()
+        peers = [p for p in snap.get("peers", []) if p.get("in_world")]
+        cam = self._read_local_camera() if (snap.get("active") and peers) else None
+
+        if not cam:
+            if self.visible:
+                self.canvas.delete("all")
+                self.win.withdraw()
+                self.visible = False
+            return
+
+        cam_pos, cam_rot, fov = cam
+        if not self.visible:
+            self.win.deiconify()
+            self._apply_click_through()
+            if sys.platform == "win32":
+                try:
+                    user32 = ctypes.windll.user32
+                    hwnd = self.win.winfo_id()
+                    parent = user32.GetParent(hwnd) or hwnd
+                    user32.SetWindowPos(parent, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                except Exception:
+                    pass
+            self.visible = True
+
+        self.canvas.delete("all")
+        for p in peers:
+            pid = int(p["pid"])
+            hp = max(0.0, float(p.get("hp", 100.0)))
+            prev_max = self.max_hp_by_pid.get(pid, 100.0)
+            max_hp = max(prev_max, hp, 100.0)
+            self.max_hp_by_pid[pid] = max_hp
+
+            proj = project_world_to_screen(
+                (float(p["x"]), float(p["y"]), float(p["z"]) + 215.0),
+                cam_pos,
+                cam_rot,
+                fov,
+                self.sw,
+                self.sh,
+            )
+            if proj is None:
+                continue
+            sx, sy, dist_m = proj
+            name = str(p.get("name", f"Wizard{pid}"))
+            ratio = max(0.0, min(1.0, hp / max_hp))
+            bar_col = COLORS["green"] if ratio > 0.6 else (COLORS["amber"] if ratio > 0.3 else COLORS["red"])
+
+            # Name with crisp drop shadow
+            label_text = f"{name}  ({int(dist_m)}m)"
+            self.canvas.create_text(sx + 1, sy - 15, text=label_text, fill="#000000", font=("Segoe UI", 11, "bold"))
+            self.canvas.create_text(sx, sy - 16, text=label_text, fill=COLORS["gold"], font=("Segoe UI", 11, "bold"))
+
+            # Health bar background + fill + HP text
+            bar_w = 116
+            bar_h = 10
+            x0 = sx - bar_w / 2
+            y0 = sy - 2
+            self.canvas.create_rectangle(x0 - 1, y0 - 1, x0 + bar_w + 1, y0 + bar_h + 1, fill="#000000", outline="#2d3448")
+            self.canvas.create_rectangle(x0, y0, x0 + bar_w, y0 + bar_h, fill="#1c202c", outline="")
+            if ratio > 0:
+                self.canvas.create_rectangle(x0, y0, x0 + bar_w * ratio, y0 + bar_h, fill=bar_col, outline="")
+            hp_str = f"{int(round(hp))} / {int(round(max_hp))} HP"
+            self.canvas.create_text(sx + 1, y0 + bar_h + 9, text=hp_str, fill="#000000", font=("Segoe UI", 8, "bold"))
+            self.canvas.create_text(sx, y0 + bar_h + 8, text=hp_str, fill=COLORS["text"], font=("Segoe UI", 8, "bold"))
+
+    def destroy(self) -> None:
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
 
 
 class GlobalF8Watcher:
@@ -432,6 +635,7 @@ class OverlayApp:
         self._position_window()
         self._build_ui()
         self._bind_events()
+        self.hud = NameplateHUD(self.root, self.manager)
 
         if start_hidden:
             self.root.withdraw()
@@ -441,6 +645,7 @@ class OverlayApp:
         self._write_heartbeat()
         self._poll_hotkey()
         self._refresh_ui()
+        self._tick_hud()
 
     def _load_config(self) -> Dict[str, Any]:
         if not self.config_path.exists():
@@ -1359,9 +1564,20 @@ class OverlayApp:
         self._refresh_ui_once()
         self.root.after(500, self._refresh_ui)
 
+    def _tick_hud(self) -> None:
+        try:
+            self.hud.update()
+        except Exception:
+            pass
+        self.root.after(33, self._tick_hud)
+
     def quit_app(self) -> None:
         self._save_config()
         self.manager.stop()
+        try:
+            self.hud.destroy()
+        except Exception:
+            pass
         try:
             self.heartbeat_path.unlink(missing_ok=True)
         except OSError:
