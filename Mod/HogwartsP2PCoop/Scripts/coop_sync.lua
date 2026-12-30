@@ -345,7 +345,7 @@ local function kindOfCast(what)
     if l:find(u, 1, true) then return "utility" end
   end
   if l:find("heavy", 1, true) then return "heavy" end
-  if l:find("basic", 1, true) or l:find("pewpew", 1, true) or l:find("bp_stupefyspell_c", 1, true) then
+  if l:find("basic", 1, true) or l:find("pewpew", 1, true) or l:find("stupefy", 1, true) then
     return "light"
   end
   return "heavy"
@@ -372,9 +372,51 @@ local function checkLumosActive(wand)
   return lumosState
 end
 
+local lastAimTarget = nil
+
+local function computeCameraAimTarget(pawn)
+  local tx, ty, tz = 0, 0, 0
+  local ok = false
+  pcall(function()
+    local pc = FindFirstOf("PlayerController")
+    if valid(pc) and valid(pc.PlayerCameraManager) then
+      local camLoc = pc.PlayerCameraManager:GetCameraLocation()
+      local camRot = pc.PlayerCameraManager:GetCameraRotation()
+      if camLoc and camRot then
+        local pitchRad = math.rad(camRot.Pitch or 0)
+        local yawRad = math.rad(camRot.Yaw or 0)
+        local cp = math.cos(pitchRad)
+        local dx = cp * math.cos(yawRad)
+        local dy = cp * math.sin(yawRad)
+        local dz = math.sin(pitchRad)
+        tx = camLoc.X + dx * 1800.0
+        ty = camLoc.Y + dy * 1800.0
+        tz = camLoc.Z + dz * 1800.0
+        ok = true
+      end
+    end
+  end)
+  if ok then return tx, ty, tz end
+  if valid(pawn) then
+    pcall(function()
+      local l = pawn:K2_GetActorLocation()
+      local r = pawn:K2_GetActorRotation()
+      if l and r then
+        local yawRad = math.rad(r.Yaw or 0)
+        tx = l.X + math.cos(yawRad) * 1500.0
+        ty = l.Y + math.sin(yawRad) * 1500.0
+        tz = l.Z + 40.0
+        ok = true
+      end
+    end)
+  end
+  if ok then return tx, ty, tz end
+  return 0, 0, 0
+end
+
 local function emitCast(kind, what)
   local now = os.clock()
-  if now - lastCastTime < 0.25 then return end
+  if now - lastCastTime < 0.22 then return end
   lastCastTime = now
   castSeq = (castSeq % 60000) + 1
   M.castsSent = M.castsSent + 1
@@ -392,6 +434,8 @@ local function emitCast(kind, what)
       "local.dmg",
       string.format("seq=%d\nx=%.1f\ny=%.1f\nz=%.1f\namt=%.1f\nspell=%s\n", dmgOutSeq, tx, ty, tz, amt, clean)
     )
+  elseif (kind == "light" or kind == "heavy") and lastAimTarget then
+    tx, ty, tz = lastAimTarget.x, lastAimTarget.y, lastAimTarget.z
   end
   ipc.writeAtomic(
     "local.cast",
@@ -559,6 +603,11 @@ function M.readLocalState(pawn, now)
   if enemy then
     s.enemy_ok = 1
     s.enemy_x, s.enemy_y, s.enemy_z = enemy.x, enemy.y, enemy.z
+  end
+
+  local ax, ay, az = computeCameraAimTarget(pawn)
+  if math.abs(ax) + math.abs(ay) > 1.0 then
+    lastAimTarget = { x = ax, y = ay, z = az }
   end
 
   s.in_world = 1

@@ -190,7 +190,19 @@ function M.readLook(pawn)
       if not wandLines or wandLines.mesh ~= mesh then
         local w = { "wand.mesh=" .. mesh }
         local socket = ""
-        pcall(function() socket = c:GetAttachSocketName():ToString() end)
+        local cur = c
+        for _ = 1, 5 do
+          if not valid(cur) then break end
+          local s = ""
+          pcall(function() s = cur:GetAttachSocketName():ToString() end)
+          if s and s ~= "None" and s ~= "" then
+            socket = s
+            break
+          end
+          local parent = nil
+          pcall(function() parent = cur.AttachParent end)
+          cur = parent
+        end
         if socket ~= "None" and socket ~= "" then
           w[#w + 1] = "wand.socket=" .. socket:gsub("[^%w_]", "_")
         end

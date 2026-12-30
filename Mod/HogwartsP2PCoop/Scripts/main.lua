@@ -250,8 +250,15 @@ LoopAsync(50, function()
       -- 2. Read remote peers, casts, and co-op damage from P2P daemon (zero-flicker!)
       local meta, peerList = ipc.readPeersState()
       if meta then lastMeta = meta end
-      local castsMap = (tickCount % 2 == 0) and ipc.readPeersCasts() or nil
-      remote.syncTick(world, peerList, castsMap, lastLookText, os.time())
+      local castsMap = ipc.readPeersCasts()
+      local camPos = { X = state.x, Y = state.y, Z = state.z + 160.0 }
+      pcall(function()
+        if valid(pcCache) and valid(pcCache.PlayerCameraManager) then
+          local cl = pcCache.PlayerCameraManager:GetCameraLocation()
+          if cl then camPos = { X = cl.X, Y = cl.Y, Z = cl.Z } end
+        end
+      end)
+      remote.syncTick(world, peerList, castsMap, lastLookText, os.time(), camPos)
 
       if tickCount % 4 == 0 then
         local dmgMap = ipc.readPeersDmg()
