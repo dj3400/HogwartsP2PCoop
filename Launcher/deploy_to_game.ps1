@@ -1,7 +1,7 @@
 # Deploy HogwartsP2PCoop to both Hogwarts Legacy\Mods and Phoenix\Binaries\Win64\Mods
 $ErrorActionPreference = 'Stop'
 
-$SrcRoot = 'C:\Users\dj340\.gemini\antigravity\scratch\HogwartsP2PCoop'
+$SrcRoot = Split-Path -Parent $PSScriptRoot
 $GameRoot = 'C:\Program Files (x86)\Steam\steamapps\common\Hogwarts Legacy'
 $RootMods = Join-Path $GameRoot 'Mods'
 $Win64 = Join-Path $GameRoot 'Phoenix\Binaries\Win64'

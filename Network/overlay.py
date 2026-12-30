@@ -1,0 +1,1145 @@
+r"""
+HogwartsP2PCoop - F8 In-Game Host & Join Overlay
+================================================
+Zero external dependencies (Python 3.10+ standard library: tkinter + ctypes + p2p_daemon).
+
+Press F8 at any time (including over Hogwarts Legacy in Windowed Fullscreen / Borderless)
+to toggle the overlay, Host a 1-4 player P2P room, scan LAN, or Join a friend's room.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ipaddress
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from p2p_daemon import (  # noqa: E402
+    DEFAULT_PORT,
+    MAX_PLAYERS,
+    P2PDaemon,
+    atomic_write,
+    default_ipc_dir,
+    discover_lan_hosts,
+    get_lan_ip,
+)
+
+VK_F8 = 0x77
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_SHOWWINDOW = 0x0040
+HWND_TOPMOST = -1
+
+# Hogwarts-inspired dark palette
+COLORS = {
+    "bg": "#11131a",
+    "panel": "#181c26",
+    "panel_alt": "#1f2433",
+    "border": "#2d3448",
+    "gold": "#d4af37",
+    "gold_hover": "#e5c158",
+    "gold_dim": "#8c7426",
+    "text": "#ede8dc",
+    "muted": "#9aa3b5",
+    "green": "#3ecf8e",
+    "green_bg": "#153229",
+    "amber": "#f0b429",
+    "amber_bg": "#332814",
+    "red": "#e05263",
+    "red_bg": "#33171d",
+    "blue": "#4da3ff",
+    "input_bg": "#0d0f15",
+}
+
+
+def get_tailscale_ip() -> Optional[str]:
+    """Return a Tailscale IPv4 address (100.64.0.0/10) if present on this machine."""
+    try:
+        cgnat = ipaddress.ip_network("100.64.0.0/10")
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for info in infos:
+            ip_str = info[4][0]
+            try:
+                if ipaddress.ip_address(ip_str) in cgnat:
+                    return ip_str
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
+def parse_host_target(raw: str, default_port: int = DEFAULT_PORT) -> Tuple[str, int]:
+    """Parse 'IP' or 'IP:PORT' into (ip, port). Raises ValueError if invalid."""
+    text = raw.strip()
+    if not text:
+        raise ValueError("Please enter a Host IP address.")
+    if ":" in text:
+        host, port_s = text.rsplit(":", 1)
+        host = host.strip()
+        if not host:
+            raise ValueError("Host IP cannot be empty.")
+        try:
+            port = int(port_s.strip())
+        except ValueError as exc:
+            raise ValueError("Port must be a number (e.g. 27777).") from exc
+        if not (1 <= port <= 65535):
+            raise ValueError("Port must be between 1 and 65535.")
+        return host, port
+    return text, default_port
+
+
+class SessionManager:
+    """Thread-safe controller that owns the P2PDaemon lifecycle for the overlay."""
+
+    def __init__(self, ipc_dir: Optional[Path] = None) -> None:
+        self.ipc_dir = ipc_dir or default_ipc_dir()
+        self.ipc_dir.mkdir(parents=True, exist_ok=True)
+        (self.ipc_dir / "peer_looks").mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.Lock()
+        self._daemon: Optional[P2PDaemon] = None
+        self._thread: Optional[threading.Thread] = None
+        self._error: str = ""
+        self._host_target: str = ""
+        self._overlay_cmd_seq: int = 0
+        self.lan_ip: str = get_lan_ip()
+        self.tailscale_ip: Optional[str] = get_tailscale_ip()
+
+    def refresh_ips(self) -> None:
+        self.lan_ip = get_lan_ip()
+        self.tailscale_ip = get_tailscale_ip()
+
+    def _write_offline_ipc(self) -> None:
+        now_ts = int(time.time())
+        atomic_write(
+            self.ipc_dir / "peers.state",
+            f"#daemon role=offline pid=-1 port={DEFAULT_PORT} ghost=0 ghost_mode=off combat=0 time={now_ts}\n",
+        )
+        status = {
+            "version": "0.5",
+            "role": "offline",
+            "port": DEFAULT_PORT,
+            "local_peer_id": None,
+            "player_name": "",
+            "players_online": 0,
+            "max_players": MAX_PLAYERS,
+            "peers": [],
+            "timestamp": now_ts,
+        }
+        atomic_write(self.ipc_dir / "daemon_status.json", json.dumps(status, indent=2) + "\n")
+
+    def stop(self) -> None:
+        with self._lock:
+            daemon = self._daemon
+            thread = self._thread
+            self._daemon = None
+            self._thread = None
+            self._host_target = ""
+            self._error = ""
+        if daemon is not None:
+            daemon.running = False
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        if daemon is not None:
+            try:
+                daemon.close()
+            except Exception:
+                pass
+        self._write_offline_ipc()
+
+    def _start_daemon(self, daemon: P2PDaemon, host_target: str = "") -> None:
+        def _runner() -> None:
+            try:
+                daemon.run()
+            except Exception as exc:
+                with self._lock:
+                    self._error = str(exc)
+
+        thread = threading.Thread(target=_runner, name="HogwartsP2PDaemon", daemon=True)
+        with self._lock:
+            self._daemon = daemon
+            self._thread = thread
+            self._host_target = host_target
+            self._error = ""
+        thread.start()
+
+    def start_host(self, player_name: str, port: int = DEFAULT_PORT, enable_ghost: bool = False) -> Tuple[bool, str]:
+        self.stop()
+        self.refresh_ips()
+        clean_name = (player_name.strip() or "Player1")[:24]
+        try:
+            daemon = P2PDaemon(
+                role="host",
+                port=port,
+                player_name=clean_name,
+                ipc_dir=self.ipc_dir,
+                host_addr=None,
+                enable_ghost=enable_ghost,
+            )
+        except OSError as exc:
+            msg = f"Could not bind UDP port {port}: {exc}"
+            with self._lock:
+                self._error = msg
+            return False, msg
+
+        self._start_daemon(daemon, host_target=f"{self.lan_ip}:{port}")
+        return True, f"Hosting on {self.lan_ip}:{port}"
+
+    def start_join(self, raw_host: str, player_name: str, default_port: int = DEFAULT_PORT) -> Tuple[bool, str]:
+        try:
+            ip, port = parse_host_target(raw_host, default_port)
+        except ValueError as exc:
+            with self._lock:
+                self._error = str(exc)
+            return False, str(exc)
+
+        self.stop()
+        clean_name = (player_name.strip() or "Player2")[:24]
+        try:
+            daemon = P2PDaemon(
+                role="join",
+                port=port,
+                player_name=clean_name,
+                ipc_dir=self.ipc_dir,
+                host_addr=(ip, port),
+                enable_ghost=False,
+            )
+        except OSError as exc:
+            msg = f"Network error: {exc}"
+            with self._lock:
+                self._error = msg
+            return False, msg
+
+        self._start_daemon(daemon, host_target=f"{ip}:{port}")
+        return True, f"Connecting to {ip}:{port}..."
+
+    def send_overlay_action(self, action: str) -> None:
+        self._overlay_cmd_seq += 1
+        atomic_write(
+            self.ipc_dir / "overlay_cmd.txt",
+            f"seq={self._overlay_cmd_seq}\naction={action}\n",
+        )
+
+    def read_game_status(self) -> Dict[str, Any]:
+        path = self.ipc_dir / "mod_status.json"
+        if not path.exists():
+            return {"detected": False, "in_world": False, "level": ""}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return {"detected": False, "in_world": False, "level": ""}
+        ts = int(data.get("timestamp", 0) or 0)
+        fresh = (time.time() - ts) <= 12.0
+        return {
+            "detected": fresh,
+            "in_world": bool(data.get("in_world", False)) and fresh,
+            "level": str(data.get("level", "")),
+        }
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            daemon = self._daemon
+            thread = self._thread
+            error = self._error
+            host_target = self._host_target
+
+        if daemon is None or (thread is not None and not thread.is_alive() and not daemon.running):
+            return {
+                "active": False,
+                "state": "error" if error else "offline",
+                "role": "offline",
+                "port": DEFAULT_PORT,
+                "host_target": "",
+                "local_peer_id": None,
+                "player_name": "",
+                "lan_ip": self.lan_ip,
+                "tailscale_ip": self.tailscale_ip,
+                "players_online": 0,
+                "max_players": MAX_PLAYERS,
+                "peers": [],
+                "packets_tx": 0,
+                "packets_rx": 0,
+                "error": error,
+            }
+
+        peers_list = []
+        for pid, p in sorted(list(daemon.peers.items())):
+            peers_list.append(
+                {
+                    "pid": pid,
+                    "name": p.name,
+                    "rtt_ms": round(p.rtt_ms, 0),
+                    "in_world": bool(p.state.get("in_world", 0)),
+                    "is_ghost": bool(p.is_ghost),
+                }
+            )
+
+        if daemon.role == "host":
+            state = "hosting"
+        elif daemon.local_peer_id is not None:
+            state = "connected"
+        else:
+            state = "connecting"
+
+        return {
+            "active": True,
+            "state": state,
+            "role": daemon.role,
+            "port": daemon.port,
+            "host_target": host_target,
+            "local_peer_id": daemon.local_peer_id,
+            "player_name": daemon.player_name,
+            "lan_ip": self.lan_ip,
+            "tailscale_ip": self.tailscale_ip,
+            "players_online": (len(peers_list) + 1) if state in ("hosting", "connected") else 0,
+            "max_players": MAX_PLAYERS,
+            "peers": peers_list,
+            "packets_tx": daemon.packets_tx,
+            "packets_rx": daemon.packets_rx,
+            "error": error,
+        }
+
+
+class GlobalF8Watcher:
+    """Rising-edge global F8 hotkey detector using Win32 GetAsyncKeyState."""
+
+    def __init__(self) -> None:
+        self._was_down = False
+        self._user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+
+    def poll_pressed(self) -> bool:
+        if self._user32 is None:
+            return False
+        try:
+            down = bool(self._user32.GetAsyncKeyState(VK_F8) & 0x8000)
+        except Exception:
+            return False
+        triggered = down and not self._was_down
+        self._was_down = down
+        return triggered
+
+
+class OverlayApp:
+    """Frameless, always-on-top F8 Host/Join overlay window for Hogwarts Legacy."""
+
+    WIDTH = 410
+    HEIGHT = 530
+
+    def __init__(self, start_hidden: bool = False, ipc_dir: Optional[Path] = None) -> None:
+        self.manager = SessionManager(ipc_dir=ipc_dir)
+        self.config_path = self.manager.ipc_dir / "overlay_config.json"
+        self.config = self._load_config()
+        self.f8_watcher = GlobalF8Watcher()
+
+        self.root = tk.Tk()
+        self.root.title("HogwartsP2PCoop Overlay (F8)")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.95)
+        self.root.configure(bg=COLORS["border"])
+
+        self.visible = not start_hidden
+        self.active_tab = "host"
+        self.scanning = False
+        self.discovered_hosts: List[Dict[str, Any]] = []
+        self._drag_x = 0
+        self._drag_y = 0
+        self._toast_after_id: Optional[str] = None
+
+        self.var_name = tk.StringVar(value=str(self.config.get("player_name", "Player1")))
+        self.var_port = tk.StringVar(value=str(self.config.get("port", DEFAULT_PORT)))
+        self.var_host_ip = tk.StringVar(value=str(self.config.get("last_host_ip", "")))
+        self.var_ghost = tk.BooleanVar(value=False)
+
+        self._position_window()
+        self._build_ui()
+        self._bind_events()
+
+        if start_hidden:
+            self.root.withdraw()
+        else:
+            self._enforce_topmost()
+
+        self._poll_hotkey()
+        self._refresh_ui()
+
+    def _load_config(self) -> Dict[str, Any]:
+        if not self.config_path.exists():
+            return {}
+        try:
+            return json.loads(self.config_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return {}
+
+    def _save_config(self) -> None:
+        data = {
+            "player_name": self.var_name.get().strip()[:24] or "Player1",
+            "port": self._parsed_port(),
+            "last_host_ip": self.var_host_ip.get().strip(),
+            "window_x": self.root.winfo_x(),
+            "window_y": self.root.winfo_y(),
+        }
+        try:
+            atomic_write(self.config_path, json.dumps(data, indent=2) + "\n")
+        except Exception:
+            pass
+
+    def _parsed_port(self) -> int:
+        try:
+            p = int(self.var_port.get().strip())
+            if 1 <= p <= 65535:
+                return p
+        except ValueError:
+            pass
+        return DEFAULT_PORT
+
+    def _position_window(self) -> None:
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        x = self.config.get("window_x")
+        y = self.config.get("window_y")
+        if not isinstance(x, int) or not isinstance(y, int) or x < -50 or y < -50 or x > sw - 80 or y > sh - 80:
+            x = max(20, (sw - self.WIDTH) // 2)
+            y = max(20, (sh - self.HEIGHT) // 2)
+        self.root.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+
+    def _enforce_topmost(self) -> None:
+        self.root.attributes("-topmost", True)
+        self.root.lift()
+        if sys.platform == "win32":
+            try:
+                hwnd = self.root.winfo_id()
+                parent = ctypes.windll.user32.GetParent(hwnd) or hwnd
+                ctypes.windll.user32.SetWindowPos(
+                    parent, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+                )
+            except Exception:
+                pass
+
+    def _build_ui(self) -> None:
+        outer = tk.Frame(self.root, bg=COLORS["bg"], padx=14, pady=12)
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # --- Title Bar (Draggable) ---
+        header = tk.Frame(outer, bg=COLORS["bg"], cursor="fleur")
+        header.pack(fill="x", pady=(0, 8))
+        header.bind("<ButtonPress-1>", self._start_drag)
+        header.bind("<B1-Motion>", self._on_drag)
+
+        title_lbl = tk.Label(
+            header,
+            text="HOGWARTS P2P CO-OP",
+            fg=COLORS["gold"],
+            bg=COLORS["bg"],
+            font=("Segoe UI", 12, "bold"),
+            cursor="fleur",
+        )
+        title_lbl.pack(side="left")
+        title_lbl.bind("<ButtonPress-1>", self._start_drag)
+        title_lbl.bind("<B1-Motion>", self._on_drag)
+
+        f8_pill = tk.Label(
+            header,
+            text=" F8 ",
+            fg=COLORS["bg"],
+            bg=COLORS["gold"],
+            font=("Segoe UI", 8, "bold"),
+        )
+        f8_pill.pack(side="left", padx=(8, 0))
+
+        btn_quit = tk.Button(
+            header,
+            text="✕",
+            command=self.quit_app,
+            bg=COLORS["bg"],
+            fg=COLORS["muted"],
+            activebackground=COLORS["red_bg"],
+            activeforeground=COLORS["red"],
+            bd=0,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+            padx=6,
+        )
+        btn_quit.pack(side="right")
+
+        btn_hide = tk.Button(
+            header,
+            text="Hide",
+            command=self.hide_overlay,
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            padx=8,
+            pady=2,
+        )
+        btn_hide.pack(side="right", padx=(0, 6))
+
+        # --- Status Strip ---
+        status_bar = tk.Frame(outer, bg=COLORS["panel"], padx=10, pady=7, highlightbackground=COLORS["border"], highlightthickness=1)
+        status_bar.pack(fill="x", pady=(0, 10))
+
+        self.lbl_net_status = tk.Label(
+            status_bar,
+            text="● OFFLINE",
+            fg=COLORS["muted"],
+            bg=COLORS["panel"],
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_net_status.pack(side="left")
+
+        self.lbl_game_status = tk.Label(
+            status_bar,
+            text="Game: Waiting",
+            fg=COLORS["muted"],
+            bg=COLORS["panel"],
+            font=("Segoe UI", 8),
+            anchor="e",
+        )
+        self.lbl_game_status.pack(side="right")
+
+        # --- Wizard Profile Row ---
+        profile_row = tk.Frame(outer, bg=COLORS["bg"])
+        profile_row.pack(fill="x", pady=(0, 10))
+
+        name_col = tk.Frame(profile_row, bg=COLORS["bg"])
+        name_col.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Label(name_col, text="WIZARD NAME", fg=COLORS["muted"], bg=COLORS["bg"], font=("Segoe UI", 7, "bold")).pack(anchor="w")
+        self.entry_name = tk.Entry(
+            name_col,
+            textvariable=self.var_name,
+            bg=COLORS["input_bg"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["gold"],
+            relief="flat",
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["gold"],
+            highlightthickness=1,
+            font=("Segoe UI", 10),
+        )
+        self.entry_name.pack(fill="x", ipady=4, pady=(2, 0))
+
+        port_col = tk.Frame(profile_row, bg=COLORS["bg"], width=82)
+        port_col.pack(side="right")
+        port_col.pack_propagate(False)
+        tk.Label(port_col, text="UDP PORT", fg=COLORS["muted"], bg=COLORS["bg"], font=("Segoe UI", 7, "bold")).pack(anchor="w")
+        self.entry_port = tk.Entry(
+            port_col,
+            textvariable=self.var_port,
+            bg=COLORS["input_bg"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["gold"],
+            relief="flat",
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["gold"],
+            highlightthickness=1,
+            font=("Segoe UI", 10),
+            justify="center",
+        )
+        self.entry_port.pack(fill="x", ipady=4, pady=(2, 0))
+
+        # --- Mode Switcher (HOST | JOIN) ---
+        tab_bar = tk.Frame(outer, bg=COLORS["panel"], padx=3, pady=3)
+        tab_bar.pack(fill="x", pady=(0, 10))
+
+        self.btn_tab_host = tk.Button(
+            tab_bar,
+            text="HOST ROOM",
+            command=lambda: self._switch_tab("host"),
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+            pady=6,
+        )
+        self.btn_tab_host.pack(side="left", fill="x", expand=True, padx=(0, 2))
+
+        self.btn_tab_join = tk.Button(
+            tab_bar,
+            text="JOIN ROOM",
+            command=lambda: self._switch_tab("join"),
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+            pady=6,
+        )
+        self.btn_tab_join.pack(side="right", fill="x", expand=True, padx=(2, 0))
+
+        # --- Tab Container ---
+        self.tab_container = tk.Frame(outer, bg=COLORS["panel"], padx=12, pady=10, highlightbackground=COLORS["border"], highlightthickness=1)
+        self.tab_container.pack(fill="x", pady=(0, 10))
+
+        # HOST Panel
+        self.frame_host = tk.Frame(self.tab_container, bg=COLORS["panel"])
+
+        tk.Label(
+            self.frame_host,
+            text="Share one of these addresses with up to 3 friends:",
+            fg=COLORS["muted"],
+            bg=COLORS["panel"],
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(0, 6))
+
+        lan_row = tk.Frame(self.frame_host, bg=COLORS["panel_alt"], padx=8, pady=5)
+        lan_row.pack(fill="x", pady=(0, 5))
+        self.lbl_lan_ip = tk.Label(
+            lan_row,
+            text=f"LAN: {self.manager.lan_ip}:{DEFAULT_PORT}",
+            fg=COLORS["text"],
+            bg=COLORS["panel_alt"],
+            font=("Consolas", 9, "bold"),
+        )
+        self.lbl_lan_ip.pack(side="left")
+        tk.Button(
+            lan_row,
+            text="Copy",
+            command=self._copy_lan_ip,
+            bg=COLORS["border"],
+            fg=COLORS["text"],
+            activebackground=COLORS["gold"],
+            activeforeground=COLORS["bg"],
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            padx=8,
+            pady=1,
+        ).pack(side="right")
+
+        self.ts_row = tk.Frame(self.frame_host, bg=COLORS["panel_alt"], padx=8, pady=5)
+        self.lbl_ts_ip = tk.Label(
+            self.ts_row,
+            text="",
+            fg=COLORS["blue"],
+            bg=COLORS["panel_alt"],
+            font=("Consolas", 9, "bold"),
+        )
+        self.lbl_ts_ip.pack(side="left")
+        tk.Button(
+            self.ts_row,
+            text="Copy",
+            command=self._copy_ts_ip,
+            bg=COLORS["border"],
+            fg=COLORS["text"],
+            activebackground=COLORS["gold"],
+            activeforeground=COLORS["bg"],
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            padx=8,
+            pady=1,
+        ).pack(side="right")
+        if self.manager.tailscale_ip:
+            self.lbl_ts_ip.config(text=f"Tailscale: {self.manager.tailscale_ip}:{DEFAULT_PORT}")
+            self.ts_row.pack(fill="x", pady=(0, 5))
+
+        self.chk_ghost = tk.Checkbutton(
+            self.frame_host,
+            text="Enable Solo Ghost Test Peer (1-PC testing only)",
+            variable=self.var_ghost,
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            activebackground=COLORS["panel"],
+            activeforeground=COLORS["text"],
+            selectcolor=COLORS["input_bg"],
+            font=("Segoe UI", 8),
+        )
+        self.chk_ghost.pack(anchor="w", pady=(2, 8))
+
+        self.btn_host_action = tk.Button(
+            self.frame_host,
+            text="Start Hosting (1–4 Players)",
+            command=self._on_host_click,
+            bg=COLORS["gold"],
+            fg=COLORS["bg"],
+            activebackground=COLORS["gold_hover"],
+            activeforeground=COLORS["bg"],
+            bd=0,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+            pady=8,
+        )
+        self.btn_host_action.pack(fill="x")
+
+        # JOIN Panel
+        self.frame_join = tk.Frame(self.tab_container, bg=COLORS["panel"])
+
+        tk.Label(
+            self.frame_join,
+            text="HOST IP (LAN / TAILSCALE / ZEROTIER)",
+            fg=COLORS["muted"],
+            bg=COLORS["panel"],
+            font=("Segoe UI", 7, "bold"),
+        ).pack(anchor="w")
+
+        join_input_row = tk.Frame(self.frame_join, bg=COLORS["panel"])
+        join_input_row.pack(fill="x", pady=(3, 8))
+
+        self.entry_host_ip = tk.Entry(
+            join_input_row,
+            textvariable=self.var_host_ip,
+            bg=COLORS["input_bg"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["gold"],
+            relief="flat",
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["gold"],
+            highlightthickness=1,
+            font=("Consolas", 10),
+        )
+        self.entry_host_ip.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
+
+        self.btn_scan = tk.Button(
+            join_input_row,
+            text="Scan LAN",
+            command=self._on_scan_lan,
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            padx=10,
+            pady=6,
+        )
+        self.btn_scan.pack(side="right")
+
+        self.frame_lan_results = tk.Frame(self.frame_join, bg=COLORS["panel"])
+        self.frame_lan_results.pack(fill="x", pady=(0, 8))
+        self.lbl_lan_hint = tk.Label(
+            self.frame_lan_results,
+            text="Click 'Scan LAN' or enter your host's IP above.",
+            fg=COLORS["muted"],
+            bg=COLORS["panel"],
+            font=("Segoe UI", 8),
+        )
+        self.lbl_lan_hint.pack(anchor="w")
+
+        self.btn_join_action = tk.Button(
+            self.frame_join,
+            text="Join Room",
+            command=self._on_join_click,
+            bg=COLORS["gold"],
+            fg=COLORS["bg"],
+            activebackground=COLORS["gold_hover"],
+            activeforeground=COLORS["bg"],
+            bd=0,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+            pady=8,
+        )
+        self.btn_join_action.pack(fill="x")
+
+        # --- Party / Peers Panel ---
+        party_box = tk.Frame(outer, bg=COLORS["panel"], padx=10, pady=8, highlightbackground=COLORS["border"], highlightthickness=1)
+        party_box.pack(fill="both", expand=True, pady=(0, 8))
+
+        party_hdr = tk.Frame(party_box, bg=COLORS["panel"])
+        party_hdr.pack(fill="x", pady=(0, 4))
+        self.lbl_party_title = tk.Label(
+            party_hdr,
+            text="PARTY (0/4)",
+            fg=COLORS["gold"],
+            bg=COLORS["panel"],
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.lbl_party_title.pack(side="left")
+
+        self.lbl_packets = tk.Label(
+            party_hdr,
+            text="",
+            fg=COLORS["muted"],
+            bg=COLORS["panel"],
+            font=("Consolas", 8),
+        )
+        self.lbl_packets.pack(side="right")
+
+        self.party_list_frame = tk.Frame(party_box, bg=COLORS["panel"])
+        self.party_list_frame.pack(fill="both", expand=True)
+
+        # --- Quick Action Buttons ---
+        action_row = tk.Frame(outer, bg=COLORS["bg"])
+        action_row.pack(fill="x", pady=(0, 6))
+
+        self.btn_tp = tk.Button(
+            action_row,
+            text="Teleport to Peer (F5)",
+            command=self._on_teleport,
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            pady=6,
+        )
+        self.btn_tp.pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+        self.btn_launch = tk.Button(
+            action_row,
+            text="Launch Game",
+            command=self._on_launch_game,
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
+            activebackground=COLORS["border"],
+            activeforeground=COLORS["text"],
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            pady=6,
+        )
+        self.btn_launch.pack(side="right", fill="x", expand=True, padx=(4, 0))
+
+        # --- Toast / Feedback & Footer ---
+        self.lbl_toast = tk.Label(
+            outer,
+            text="",
+            fg=COLORS["gold"],
+            bg=COLORS["bg"],
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.lbl_toast.pack(fill="x")
+
+        tk.Label(
+            outer,
+            text="F8: Toggle Overlay  •  F5: Teleport to Peer  •  F11: Revive Party",
+            fg=COLORS["muted"],
+            bg=COLORS["bg"],
+            font=("Segoe UI", 7),
+        ).pack(anchor="center", pady=(2, 0))
+
+        self._switch_tab("host")
+
+    def _bind_events(self) -> None:
+        self.root.bind("<Escape>", lambda _e: self.hide_overlay())
+        self.entry_host_ip.bind("<Return>", lambda _e: self._on_join_click())
+
+    def _start_drag(self, event: tk.Event) -> None:
+        self._drag_x = event.x
+        self._drag_y = event.y
+
+    def _on_drag(self, event: tk.Event) -> None:
+        x = self.root.winfo_x() + (event.x - self._drag_x)
+        y = self.root.winfo_y() + (event.y - self._drag_y)
+        self.root.geometry(f"+{x}+{y}")
+
+    def _switch_tab(self, tab: str) -> None:
+        self.active_tab = tab
+        if tab == "host":
+            self.frame_join.pack_forget()
+            self.frame_host.pack(fill="x")
+            self.btn_tab_host.config(bg=COLORS["gold"], fg=COLORS["bg"])
+            self.btn_tab_join.config(bg=COLORS["panel"], fg=COLORS["muted"])
+        else:
+            self.frame_host.pack_forget()
+            self.frame_join.pack(fill="x")
+            self.btn_tab_join.config(bg=COLORS["gold"], fg=COLORS["bg"])
+            self.btn_tab_host.config(bg=COLORS["panel"], fg=COLORS["muted"])
+
+    def _show_toast(self, message: str, color: str = COLORS["gold"], duration_ms: int = 3500) -> None:
+        self.lbl_toast.config(text=message, fg=color)
+        if self._toast_after_id:
+            try:
+                self.root.after_cancel(self._toast_after_id)
+            except Exception:
+                pass
+        self._toast_after_id = self.root.after(duration_ms, lambda: self.lbl_toast.config(text=""))
+
+    def _copy_text(self, text: str, label: str) -> None:
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            self._show_toast(f"Copied {label}: {text}", COLORS["green"])
+        except Exception:
+            self._show_toast(f"Could not copy {label}", COLORS["red"])
+
+    def _copy_lan_ip(self) -> None:
+        self._copy_text(f"{self.manager.lan_ip}:{self._parsed_port()}", "LAN address")
+
+    def _copy_ts_ip(self) -> None:
+        if self.manager.tailscale_ip:
+            self._copy_text(f"{self.manager.tailscale_ip}:{self._parsed_port()}", "Tailscale address")
+
+    def _on_host_click(self) -> None:
+        snap = self.manager.get_snapshot()
+        if snap["active"] and snap["role"] == "host":
+            self.manager.stop()
+            self._show_toast("Stopped hosting.", COLORS["amber"])
+            self._refresh_ui_once()
+            return
+
+        self._save_config()
+        ok, msg = self.manager.start_host(
+            player_name=self.var_name.get(),
+            port=self._parsed_port(),
+            enable_ghost=self.var_ghost.get(),
+        )
+        self._show_toast(msg, COLORS["green"] if ok else COLORS["red"])
+        self._refresh_ui_once()
+
+    def _on_join_click(self) -> None:
+        snap = self.manager.get_snapshot()
+        if snap["active"] and snap["role"] == "join":
+            self.manager.stop()
+            self._show_toast("Disconnected from room.", COLORS["amber"])
+            self._refresh_ui_once()
+            return
+
+        self._save_config()
+        ok, msg = self.manager.start_join(
+            raw_host=self.var_host_ip.get(),
+            player_name=self.var_name.get(),
+            default_port=self._parsed_port(),
+        )
+        self._show_toast(msg, COLORS["green"] if ok else COLORS["red"])
+        self._refresh_ui_once()
+
+    def _on_scan_lan(self) -> None:
+        if self.scanning:
+            return
+        self.scanning = True
+        self.btn_scan.config(text="Scanning...", state="disabled")
+        self._render_lan_results(scanning=True)
+
+        def _worker() -> None:
+            hosts = discover_lan_hosts(timeout=1.6)
+            self.root.after(0, lambda: self._on_scan_done(hosts))
+
+        threading.Thread(target=_worker, name="LanScan", daemon=True).start()
+
+    def _on_scan_done(self, hosts: List[Dict[str, Any]]) -> None:
+        self.scanning = False
+        self.discovered_hosts = hosts
+        self.btn_scan.config(text="Scan LAN", state="normal")
+        self._render_lan_results(scanning=False)
+
+    def _render_lan_results(self, scanning: bool = False) -> None:
+        for child in self.frame_lan_results.winfo_children():
+            child.destroy()
+
+        if scanning:
+            tk.Label(
+                self.frame_lan_results,
+                text="Scanning local network for open rooms...",
+                fg=COLORS["amber"],
+                bg=COLORS["panel"],
+                font=("Segoe UI", 8),
+            ).pack(anchor="w")
+            return
+
+        if not self.discovered_hosts:
+            tk.Label(
+                self.frame_lan_results,
+                text="No LAN rooms found. Enter a LAN or Tailscale IP manually.",
+                fg=COLORS["muted"],
+                bg=COLORS["panel"],
+                font=("Segoe UI", 8),
+            ).pack(anchor="w")
+            return
+
+        for host in self.discovered_hosts[:3]:
+            ip = host.get("ip", "")
+            port = int(host.get("port", DEFAULT_PORT))
+            name = host.get("name", "Host")
+            players = host.get("players", 1)
+            mx = host.get("max", MAX_PLAYERS)
+            target = f"{ip}:{port}"
+
+            row = tk.Frame(self.frame_lan_results, bg=COLORS["panel_alt"], padx=8, pady=4)
+            row.pack(fill="x", pady=2)
+            tk.Label(
+                row,
+                text=f"{name} ({players}/{mx}) — {target}",
+                fg=COLORS["text"],
+                bg=COLORS["panel_alt"],
+                font=("Consolas", 8),
+            ).pack(side="left")
+            tk.Button(
+                row,
+                text="Join",
+                command=lambda t=target: self._quick_join(t),
+                bg=COLORS["gold"],
+                fg=COLORS["bg"],
+                activebackground=COLORS["gold_hover"],
+                activeforeground=COLORS["bg"],
+                bd=0,
+                font=("Segoe UI", 8, "bold"),
+                cursor="hand2",
+                padx=8,
+            ).pack(side="right")
+
+    def _quick_join(self, target: str) -> None:
+        self.var_host_ip.set(target)
+        snap = self.manager.get_snapshot()
+        if snap["active"]:
+            self.manager.stop()
+        self._on_join_click()
+
+    def _on_teleport(self) -> None:
+        self.manager.send_overlay_action("teleport_peer")
+        self._show_toast("Sent Teleport to Peer 1 command to game.", COLORS["blue"])
+
+    def _on_launch_game(self) -> None:
+        try:
+            os.startfile("steam://rungameid/990080")
+            self._show_toast("Launching Hogwarts Legacy via Steam...", COLORS["green"])
+        except Exception as exc:
+            self._show_toast(f"Could not launch Steam: {exc}", COLORS["red"])
+
+    def show_overlay(self) -> None:
+        self.visible = True
+        self.root.deiconify()
+        self._enforce_topmost()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def hide_overlay(self) -> None:
+        self._save_config()
+        self.visible = False
+        self.root.withdraw()
+
+    def toggle_overlay(self) -> None:
+        if self.visible:
+            self.hide_overlay()
+        else:
+            self.show_overlay()
+
+    def _poll_hotkey(self) -> None:
+        if self.f8_watcher.poll_pressed():
+            self.toggle_overlay()
+        self.root.after(40, self._poll_hotkey)
+
+    def _refresh_ui_once(self) -> None:
+        snap = self.manager.get_snapshot()
+        game = self.manager.read_game_status()
+
+        port_display = snap["port"] if snap["active"] else self._parsed_port()
+        self.lbl_lan_ip.config(text=f"LAN: {snap['lan_ip']}:{port_display}")
+        if snap["tailscale_ip"]:
+            self.lbl_ts_ip.config(text=f"Tailscale: {snap['tailscale_ip']}:{port_display}")
+
+        state = snap["state"]
+        if state == "hosting":
+            self.lbl_net_status.config(text=f"● HOSTING  ({snap['lan_ip']}:{snap['port']})", fg=COLORS["green"])
+        elif state == "connected":
+            self.lbl_net_status.config(
+                text=f"● CONNECTED as Peer {snap['local_peer_id']} ({snap['host_target']})",
+                fg=COLORS["green"],
+            )
+        elif state == "connecting":
+            self.lbl_net_status.config(text=f"● CONNECTING to {snap['host_target']}...", fg=COLORS["amber"])
+        elif state == "error":
+            self.lbl_net_status.config(text="● ERROR", fg=COLORS["red"])
+        else:
+            self.lbl_net_status.config(text="● OFFLINE", fg=COLORS["muted"])
+
+        if game["in_world"]:
+            self.lbl_game_status.config(text="Game: In-World ✓", fg=COLORS["green"])
+        elif game["detected"]:
+            self.lbl_game_status.config(text="Game: Menu / Loading", fg=COLORS["amber"])
+        else:
+            self.lbl_game_status.config(text="Game: Waiting", fg=COLORS["muted"])
+
+        # Update Host / Join buttons
+        if snap["active"] and snap["role"] == "host":
+            self.btn_host_action.config(text="Stop Hosting", bg=COLORS["red"], fg=COLORS["text"])
+        else:
+            self.btn_host_action.config(text="Start Hosting (1–4 Players)", bg=COLORS["gold"], fg=COLORS["bg"])
+
+        if snap["active"] and snap["role"] == "join":
+            self.btn_join_action.config(text="Disconnect", bg=COLORS["red"], fg=COLORS["text"])
+        else:
+            self.btn_join_action.config(text="Join Room", bg=COLORS["gold"], fg=COLORS["bg"])
+
+        # Update Party List
+        self.lbl_party_title.config(text=f"PARTY ({snap['players_online']}/{snap['max_players']})")
+        if snap["active"]:
+            self.lbl_packets.config(text=f"TX {snap['packets_tx']}  RX {snap['packets_rx']}")
+        else:
+            self.lbl_packets.config(text="")
+
+        for child in self.party_list_frame.winfo_children():
+            child.destroy()
+
+        if not snap["active"]:
+            tk.Label(
+                self.party_list_frame,
+                text="Not in a session. Host a room or Join a friend above.",
+                fg=COLORS["muted"],
+                bg=COLORS["panel"],
+                font=("Segoe UI", 8),
+            ).pack(anchor="w", pady=4)
+        else:
+            role_tag = "HOST" if snap["role"] == "host" else f"PEER {snap['local_peer_id'] if snap['local_peer_id'] is not None else '?'}"
+            self._add_party_row(
+                f"{snap['player_name']} (You)",
+                role_tag,
+                "In-World" if game["in_world"] else "Waiting",
+                COLORS["green"] if game["in_world"] else COLORS["amber"],
+            )
+            for p in snap["peers"]:
+                tag = "GHOST" if p["is_ghost"] else (f"{int(p['rtt_ms'])} ms" if p["rtt_ms"] > 0 else "LAN")
+                status_txt = "In-World" if p["in_world"] else "Menu"
+                status_col = COLORS["green"] if p["in_world"] else COLORS["amber"]
+                self._add_party_row(p["name"], tag, status_txt, status_col)
+
+    def _add_party_row(self, name: str, badge: str, status_text: str, status_color: str) -> None:
+        row = tk.Frame(self.party_list_frame, bg=COLORS["panel_alt"], padx=8, pady=4)
+        row.pack(fill="x", pady=2)
+        tk.Label(row, text=name, fg=COLORS["text"], bg=COLORS["panel_alt"], font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Label(row, text=status_text, fg=status_color, bg=COLORS["panel_alt"], font=("Segoe UI", 8, "bold")).pack(side="right")
+        tk.Label(row, text=f"[{badge}]", fg=COLORS["muted"], bg=COLORS["panel_alt"], font=("Consolas", 8)).pack(side="right", padx=(0, 8))
+
+    def _refresh_ui(self) -> None:
+        self._refresh_ui_once()
+        self.root.after(500, self._refresh_ui)
+
+    def quit_app(self) -> None:
+        self._save_config()
+        self.manager.stop()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        try:
+            self.root.mainloop()
+        finally:
+            self.manager.stop()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="HogwartsP2PCoop F8 Host/Join Overlay")
+    parser.add_argument("--hidden", action="store_true", help="Start hidden until F8 is pressed")
+    parser.add_argument("--ipc-dir", type=Path, default=None, help="Override IPC directory")
+    args = parser.parse_args(argv)
+
+    app = OverlayApp(start_hidden=args.hidden, ipc_dir=args.ipc_dir)
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
