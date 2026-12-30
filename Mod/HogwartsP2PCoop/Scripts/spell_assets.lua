@@ -141,6 +141,18 @@ function M.resolveFromSpellTool(spellName, spellToolObj)
   return out
 end
 
+local assetRegHelpers = nil
+local assetRegChecked = false
+
+local function getAssetRegistryHelpers()
+  if assetRegChecked then return assetRegHelpers end
+  assetRegChecked = true
+  pcall(function()
+    assetRegHelpers = StaticFindObject("/Script/AssetRegistry.Default__AssetRegistryHelpers")
+  end)
+  return assetRegHelpers
+end
+
 function M.loadAsset(p)
   if not p or p == "" or p == "none" then return nil end
   local o = assetCache[p]
@@ -148,14 +160,26 @@ function M.loadAsset(p)
   o = nil
   pcall(function() o = StaticFindObject(p) end)
   if valid(o) then assetCache[p] = o; return o end
+
+  local arh = getAssetRegistryHelpers()
+  if valid(arh) and arh.GetAsset then
+    local fn = nil
+    pcall(function()
+      if EFindName and EFindName.FNAME_Add then
+        fn = FName(p, EFindName.FNAME_Add)
+      else
+        fn = FName(p)
+      end
+    end)
+    if fn then
+      pcall(function() o = arh:GetAsset({ ["ObjectPath"] = fn }) end)
+      if valid(o) then assetCache[p] = o; return o end
+    end
+  end
+
   if LoadAsset then
     pcall(function() o = LoadAsset(p) end)
     if valid(o) then assetCache[p] = o; return o end
-    local pkg = p:gsub("%.[^%.]+$", "")
-    if pkg ~= p then
-      pcall(function() o = LoadAsset(pkg) end)
-      if valid(o) then assetCache[p] = o; return o end
-    end
   end
   assetCache[p] = nil
   return nil

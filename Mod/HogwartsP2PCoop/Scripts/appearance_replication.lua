@@ -17,7 +17,32 @@ local WAND_SOCKET_CANDIDATES = {
 }
 
 local assetCache = {}
+local failedCache = {}
 local smaClassCache = nil
+local assetRegHelpers = nil
+local assetRegChecked = false
+
+local function getAssetRegistryHelpers()
+  if assetRegChecked then return assetRegHelpers end
+  assetRegChecked = true
+  pcall(function()
+    assetRegHelpers = StaticFindObject("/Script/AssetRegistry.Default__AssetRegistryHelpers")
+  end)
+  ipc.log("AppearanceReplication AssetRegistryHelpers=" .. tostring(valid(assetRegHelpers)))
+  return assetRegHelpers
+end
+
+local function findOrAddFName(name)
+  local fn = nil
+  pcall(function()
+    if EFindName and EFindName.FNAME_Add then
+      fn = FName(name, EFindName.FNAME_Add)
+    else
+      fn = FName(name)
+    end
+  end)
+  return fn
+end
 
 function M.getSmaClass()
   if valid(smaClassCache) then return smaClassCache end
@@ -29,19 +54,30 @@ function M.loadAsset(p)
   if not p or p == "" or p == "none" then return nil end
   local o = assetCache[p]
   if o and valid(o) then return o end
+  if failedCache[p] then return nil end
   o = nil
   pcall(function() o = StaticFindObject(p) end)
   if valid(o) then assetCache[p] = o; return o end
-  if LoadAsset then
-    pcall(function() o = LoadAsset(p) end)
-    if valid(o) then assetCache[p] = o; return o end
-    local pkg = p:gsub("%.[^%.]+$", "")
-    if pkg ~= p then
-      pcall(function() o = LoadAsset(pkg) end)
+
+  -- UE4SS 3.0.1 official disk asset loader (same method used by BPModLoaderMod on UE 4.27!)
+  local arh = getAssetRegistryHelpers()
+  if valid(arh) and arh.GetAsset then
+    local fn = findOrAddFName(p)
+    if fn then
+      pcall(function()
+        o = arh:GetAsset({ ["ObjectPath"] = fn })
+      end)
       if valid(o) then assetCache[p] = o; return o end
     end
   end
-  assetCache[p] = nil
+
+  -- Fallback for newer UE4SS builds that expose global LoadAsset
+  if LoadAsset then
+    pcall(function() o = LoadAsset(p) end)
+    if valid(o) then assetCache[p] = o; return o end
+  end
+
+  failedCache[p] = true
   return nil
 end
 

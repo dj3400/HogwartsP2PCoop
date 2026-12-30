@@ -25,19 +25,7 @@ local WAND_SOCKET_CANDIDATES = {
 }
 
 local function loadAsset(p)
-  if not p or p == "" then return nil end
-  local o = assetCache[p]
-  if o and valid(o) then return o end
-  o = nil
-  pcall(function() o = StaticFindObject(p) end)
-  if valid(o) then assetCache[p] = o; return o end
-  -- Load unloaded face, hair, clothing, and texture assets from disk so remote players look exact!
-  if LoadAsset then
-    pcall(function() o = LoadAsset(p) end)
-    if valid(o) then assetCache[p] = o; return o end
-  end
-  assetCache[p] = nil
-  return nil
+  return appRep.loadAsset(p)
 end
 
 local function getSmaClass()
