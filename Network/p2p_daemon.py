@@ -180,6 +180,8 @@ class PeerRecord:
         self.last_cast_ifx: str = ""
         self.last_dmg_seq: int = 0
         self.last_dmg: Optional[Dict[str, Any]] = None
+        self.last_antigrav_seq: int = 0
+        self.last_antigrav: Optional[Dict[str, Any]] = None
         self.last_revive_seq: int = 0
         self.is_ghost: bool = False
 
@@ -606,6 +608,7 @@ class P2PDaemon:
         self.local_look_version: int = 0
         self.local_cast_seq: int = 0
         self.local_dmg_seq: int = 0
+        self.local_antigrav_seq: int = 0
         self.local_revive_seq: int = 0
         self.local_cmd_seq: int = 0
         self.last_look_broadcast: float = 0.0
@@ -758,6 +761,22 @@ class P2PDaemon:
                 relay["pid"] = pid
                 self._broadcast(relay, exclude_pid=pid)
 
+            elif mtype == "antigrav":
+                peer.last_antigrav_seq = int(msg.get("seq", 0))
+                peer.last_antigrav = {
+                    "seq": peer.last_antigrav_seq,
+                    "actor_id": str(msg.get("actor_id", "")),
+                    "actor_class": str(msg.get("actor_class", "")),
+                    "x": float(msg.get("x", 0.0)),
+                    "y": float(msg.get("y", 0.0)),
+                    "z": float(msg.get("z", 0.0)),
+                    "active": bool(msg.get("active", False)),
+                    "duration": float(msg.get("duration", 5.0)),
+                }
+                relay = dict(msg)
+                relay["pid"] = pid
+                self._broadcast(relay, exclude_pid=pid)
+
             elif mtype == "revive":
                 peer.last_revive_seq = int(msg.get("seq", 0))
                 relay = dict(msg)
@@ -837,6 +856,21 @@ class P2PDaemon:
                         "z": float(msg.get("z", 0.0)),
                         "amt": float(msg.get("amt", 15.0)),
                         "spell": str(msg.get("spell", "")),
+                    }
+            elif mtype == "antigrav":
+                pid = int(msg.get("pid", -1))
+                if pid in self.peers:
+                    peer = self.peers[pid]
+                    peer.last_antigrav_seq = int(msg.get("seq", 0))
+                    peer.last_antigrav = {
+                        "seq": peer.last_antigrav_seq,
+                        "actor_id": str(msg.get("actor_id", "")),
+                        "actor_class": str(msg.get("actor_class", "")),
+                        "x": float(msg.get("x", 0.0)),
+                        "y": float(msg.get("y", 0.0)),
+                        "z": float(msg.get("z", 0.0)),
+                        "active": bool(msg.get("active", False)),
+                        "duration": float(msg.get("duration", 5.0)),
                     }
             elif mtype == "revive":
                 pid = int(msg.get("pid", -1))
@@ -949,6 +983,31 @@ class P2PDaemon:
                         }
                     )
 
+        ag_kv = read_kv_file(self.ipc_dir / "local.antigravity")
+        if ag_kv and "seq" in ag_kv:
+            try:
+                seq = int(ag_kv["seq"])
+            except ValueError:
+                seq = 0
+            if seq != self.local_antigrav_seq and seq > 0:
+                self.local_antigrav_seq = seq
+                if self.local_peer_id is not None:
+                    active_str = str(ag_kv.get("Antigravity_Active", "False")).strip().lower()
+                    self._broadcast(
+                        {
+                            "t": "antigrav",
+                            "pid": self.local_peer_id,
+                            "seq": seq,
+                            "actor_id": ag_kv.get("actor_id", ""),
+                            "actor_class": ag_kv.get("actor_class", ""),
+                            "x": float(ag_kv.get("x", 0.0) or 0.0),
+                            "y": float(ag_kv.get("y", 0.0) or 0.0),
+                            "z": float(ag_kv.get("z", 0.0) or 0.0),
+                            "active": active_str in ("true", "1"),
+                            "duration": float(ag_kv.get("duration", 5.0) or 5.0),
+                        }
+                    )
+
         cmd_kv = read_kv_file(self.ipc_dir / "cmd.txt")
         if cmd_kv and "seq" in cmd_kv:
             try:
@@ -1016,6 +1075,7 @@ class P2PDaemon:
         ]
         cast_lines: List[str] = []
         dmg_lines: List[str] = []
+        antigrav_lines: List[str] = []
         revive_lines: List[str] = []
         for pid in sorted(self.peers.keys()):
             p = self.peers[pid]
@@ -1043,6 +1103,15 @@ class P2PDaemon:
             if p.last_dmg is not None and p.last_dmg_seq > 0:
                 d = p.last_dmg
                 dmg_lines.append(f"{pid} {d['seq']} {d['x']:.1f} {d['y']:.1f} {d['z']:.1f} {d['amt']:.1f} {d['spell']}")
+            if p.last_antigrav is not None and p.last_antigrav_seq > 0:
+                ag = p.last_antigrav
+                safe_aid = str(ag["actor_id"]).replace("|", "_")
+                safe_acls = str(ag["actor_class"]).replace("|", "_")
+                active_tok = "True" if ag["active"] else "False"
+                antigrav_lines.append(
+                    f"{pid}|{ag['seq']}|{safe_aid}|{safe_acls}|"
+                    f"{ag['x']:.1f}|{ag['y']:.1f}|{ag['z']:.1f}|{active_tok}|{ag['duration']:.2f}"
+                )
             if p.last_revive_seq > 0:
                 revive_lines.append(f"{pid} {p.last_revive_seq}")
 
@@ -1051,6 +1120,8 @@ class P2PDaemon:
             atomic_write(self.ipc_dir / "peers.casts", "\n".join(cast_lines) + "\n")
         if dmg_lines:
             atomic_write(self.ipc_dir / "peers.dmg", "\n".join(dmg_lines) + "\n")
+        if antigrav_lines:
+            atomic_write(self.ipc_dir / "peers.antigravity", "\n".join(antigrav_lines) + "\n")
         if revive_lines:
             atomic_write(self.ipc_dir / "peers.revive", "\n".join(revive_lines) + "\n")
 
@@ -1160,7 +1231,7 @@ class P2PDaemon:
 
     def run(self) -> None:
         self.running = True
-        for stale in ("peers.casts", "peers.dmg", "peers.revive", "local.cast", "local.dmg", "cmd.txt"):
+        for stale in ("peers.casts", "peers.dmg", "peers.antigravity", "peers.revive", "local.cast", "local.dmg", "local.antigravity", "cmd.txt"):
             try:
                 (self.ipc_dir / stale).unlink(missing_ok=True)
             except OSError:

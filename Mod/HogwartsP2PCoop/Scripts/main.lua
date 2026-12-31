@@ -1,6 +1,7 @@
 -- HogwartsP2PCoop v0.5 (UE4SS 3.0.1) - 1-4 Player Peer-to-Peer Co-op Mod
 -- P2P Multiplayer First! (Ghost is strictly optional for solo testing only.)
 -- Hotkeys:
+--   F4  : Antigravity spell/effect on aimed/nearest target (synced to peers)
 --   F5  : Teleport to Peer 1 (or summon Ghost in solo test)
 --   F6  : [Solo Test Only] Toggle Ghost UDP peer ON / OFF (Host only)
 --   F7  : [Solo Test Only] Cycle Ghost mode (follow -> orbit -> mirror)
@@ -12,6 +13,7 @@ local ipc = require("ipc")
 local app = require("appearance")
 local remote = require("remote_player")
 local sync = require("coop_sync")
+local antigrav = require("antigravity_spell")
 
 ipc.resetLog()
 ipc.log("HogwartsP2PCoop v0.5 initializing...")
@@ -145,6 +147,7 @@ local function teleportToFirstPeer(source)
 end
 
 local function registerHotkeys()
+antigrav.initHooks()
   if not RegisterKeyBind then return end
   pcall(function()
     RegisterKeyBind(Key.F5, function()
@@ -196,6 +199,7 @@ local function registerHotkeys()
 end
 
 registerHotkeys()
+antigrav.initHooks()
 
 -- Auto-start the F8 overlay hidden in the background when Hogwarts Legacy loads the mod
 if not ipc.isOverlayAlive() then
@@ -216,6 +220,7 @@ LoopAsync(33, function()
       if not worldReady then
         if inWorldReported then
           inWorldReported = false
+          antigrav.clearAll()
           remote.clearAll()
           sync.writeLocalState({
             x = 0, y = 0, z = 0, pitch = 0, yaw = 0, roll = 0,
@@ -238,6 +243,7 @@ LoopAsync(33, function()
       pcall(function() worldAddr = world:GetAddress() end)
       if lastWorldAddr and worldAddr and lastWorldAddr ~= worldAddr then
         ipc.log("World transition detected - rebuilding remote peers")
+        antigrav.clearAll()
         remote.clearAll()
       end
       lastWorldAddr = worldAddr
@@ -256,6 +262,7 @@ LoopAsync(33, function()
       if meta then lastMeta = meta end
       local castsMap = ipc.readPeersCasts()
       remote.syncTick(world, peerList, castsMap, lastLookText, os.time())
+      antigrav.tick(0.033, world, pawn)
 
       if tickCount % 5 == 0 then
         local dmgMap = ipc.readPeersDmg()
