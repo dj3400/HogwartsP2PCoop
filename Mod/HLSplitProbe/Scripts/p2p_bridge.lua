@@ -39,6 +39,8 @@ local activePeerName  = nil
 local activePeerFace  = nil
 local activePeerPos   = nil
 local activePeerYaw   = 0.0
+local activePeerGhost = false
+local activePeerGMode = ""
 local lastCastSeq     = 0
 local castsPlayed     = 0
 
@@ -136,9 +138,10 @@ local function writeModStatus(state)
   local peerJson = {}
   if activePeerPid ~= nil then
     peerJson[#peerJson + 1] = string.format(
-      '{"pid":%d,"name":"%s","is_ghost":false,"ghost_mode":"","ready":%s,"head_valid":%s,'
+      '{"pid":%d,"name":"%s","is_ghost":%s,"ghost_mode":"%s","ready":%s,"head_valid":%s,'
         .. '"pieces_shown":1,"pieces_total":1,"playing":"biped_real","casts_played":%d,"lumos":0,"pos":[%.1f,%.1f,%.1f]}',
       activePeerPid, jesc(activePeerName or ("Wizard" .. activePeerPid)),
+      tostring(activePeerGhost), jesc(activePeerGMode),
       tostring(guestReady), tostring(guestReady), castsPlayed,
       activePeerPos and activePeerPos.X or 0,
       activePeerPos and activePeerPos.Y or 0,
@@ -271,12 +274,13 @@ local function teleportToPeer(source)
   if not (api and api.getHostPawn) then return end
   local pawn = api.getHostPawn()
   if not valid(pawn) then return end
-  if activePeerPos then
+  if activePeerGhost or not activePeerPos then
+    ipc.sendCommand("summon_ghost")
+    ipc.log(tostring(source or "TP") .. ": requested summon_ghost")
+  else
     local target = { X = activePeerPos.X + 150.0, Y = activePeerPos.Y, Z = activePeerPos.Z + 60.0 }
     pcall(function() pawn:K2_TeleportTo(target, pawn:K2_GetActorRotation()) end)
     ipc.log(tostring(source or "TP") .. ": teleported to Tailscale peer " .. tostring(activePeerName))
-  else
-    ipc.sendCommand("summon_ghost")
   end
 end
 
@@ -286,6 +290,12 @@ local function registerP2PHotkeys()
   pcall(function()
     bindFn(Key.F5, function()
       ExecuteInGameThread(function() teleportToPeer("F5") end)
+    end)
+    bindFn(Key.F6, function()
+      ExecuteInGameThread(function() ipc.sendCommand("toggle_ghost") end)
+    end)
+    bindFn(Key.F7, function()
+      ExecuteInGameThread(function() ipc.sendCommand("cycle_ghost_mode") end)
     end)
     bindFn(Key.F8, function()
       ExecuteInGameThread(function()
@@ -299,19 +309,23 @@ local function registerP2PHotkeys()
     bindFn(Key.F9, function()
       ExecuteInGameThread(function()
         ipc.log(string.format(
-          "F9 P2P STATUS: in_world=%s daemon=%s joined=%s peer=%s casts_sent=%d casts_played=%d dmg_applied=%d",
+          "F9 P2P STATUS: in_world=%s daemon=%s ghost=%s joined=%s peer=%s casts_sent=%d casts_played=%d dmg_applied=%d",
           tostring(inWorldReported),
           tostring(lastMeta and lastMeta.role or "offline"),
+          tostring(lastMeta and lastMeta.ghost_mode or "off"),
           tostring(api and api.isJoined and api.isJoined() or false),
           tostring(activePeerName or "none"),
           sync.castsSent, castsPlayed, sync.dmgApplied
         ))
       end)
     end)
+    bindFn(Key.F10, function()
+      ExecuteInGameThread(function() ipc.sendCommand("toggle_combat") end)
+    end)
     bindFn(Key.F11, function()
       ExecuteInGameThread(function() ipc.sendCommand("revive_party") end)
     end)
-    ipc.log("P2P Bridge hotkeys bound: F1=Split/Co-op Menu, F4=Antigravity, F5=TP to Peer, F8=Tailscale P2P Overlay, F9=Status, F11=Revive Party")
+    ipc.log("P2P Bridge hotkeys bound: F1=Split/Co-op Menu, F4=Antigravity, F5=TP/Summon, F6=Solo Ghost P2P, F7=Ghost Mode, F8=Tailscale P2P Overlay, F9=Status, F10=Ghost Combat, F11=Revive")
   end)
 end
 
@@ -409,12 +423,14 @@ function M.start(bridgeApi)
           peerMissTicks = 0
           activePeerPid = primaryPeer.pid
           activePeerName = primaryPeer.name
+          activePeerGhost = primaryPeer.is_ghost == true
+          activePeerGMode = primaryPeer.ghost_mode or ""
 
           local joined = api and api.isJoined and api.isJoined() or false
           local busy   = api and api.isBusy and api.isBusy() or false
           if not joined and not busy and (os.clock() - lastJoinAttempt) >= JOIN_COOLDOWN_S then
             lastJoinAttempt = os.clock()
-            ipc.log("P2P Bridge: Tailscale peer '" .. tostring(primaryPeer.name) .. "' in world -> joining real Biped_Player (Full-Screen P2P Mode)")
+            ipc.log("P2P Bridge: peer '" .. tostring(primaryPeer.name) .. "' (ghost=" .. tostring(activePeerGhost) .. ") in world -> joining real Biped_Player (Full-Screen P2P Mode)")
             if api and api.joinP2P then
               pcall(api.joinP2P)
             end
@@ -433,6 +449,8 @@ function M.start(bridgeApi)
               activePeerName = nil
               activePeerPos = nil
               activePeerFace = nil
+              activePeerGhost = false
+              activePeerGMode = ""
               if api and api.isJoined and api.isJoined() and not (api.isBusy and api.isBusy()) then
                 ipc.log("P2P Bridge: remote peer disconnected -> cleanly leaving P2P guest")
                 pcall(api.leaveP2P)

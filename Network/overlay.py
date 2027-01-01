@@ -183,6 +183,13 @@ class SessionManager:
         self._error: str = ""
         self._host_target: str = ""
         self._overlay_cmd_seq: int = 0
+        self._last_game_cmd_seq: int = 0
+        try:
+            existing_cmd = read_kv_file(self.ipc_dir / "cmd.txt")
+            if existing_cmd and "seq" in existing_cmd:
+                self._last_game_cmd_seq = int(existing_cmd["seq"])
+        except Exception:
+            pass
         self.lan_ip: str = get_lan_ip()
         self.tailscale_ip: Optional[str] = get_tailscale_ip()
 
@@ -300,6 +307,32 @@ class SessionManager:
             self.ipc_dir / "overlay_cmd.txt",
             f"seq={self._overlay_cmd_seq}\naction={action}\n",
         )
+
+    def poll_offline_game_commands(self, player_name: str, port: int = DEFAULT_PORT) -> Optional[str]:
+        """
+        If the user presses F6 (toggle_ghost) or F5 (summon_ghost) in singleplayer
+        while no P2P session is running yet, auto-start a local P2P Host + GhostPeer
+        so solo testing works identically to real Tailscale P2P with zero setup!
+        """
+        with self._lock:
+            is_running = self._daemon is not None and self._daemon.running
+        if is_running:
+            return None
+        cmd_kv = read_kv_file(self.ipc_dir / "cmd.txt")
+        if not cmd_kv or "seq" not in cmd_kv:
+            return None
+        try:
+            seq = int(cmd_kv["seq"])
+        except ValueError:
+            return None
+        if seq <= 0 or seq == self._last_game_cmd_seq:
+            return None
+        self._last_game_cmd_seq = seq
+        action = cmd_kv.get("action", "")
+        if action in ("toggle_ghost", "summon_ghost"):
+            ok, msg = self.start_host(player_name or "Player1", port, enable_ghost=True)
+            return f"Solo P2P Ghost auto-started (F6): {msg}" if ok else msg
+        return None
 
     def read_game_status(self) -> Dict[str, Any]:
         path = self.ipc_dir / "mod_status.json"
@@ -1473,6 +1506,10 @@ class OverlayApp:
         self.root.after(40, self._poll_hotkey)
 
     def _refresh_ui_once(self) -> None:
+        auto_msg = self.manager.poll_offline_game_commands(self.var_name.get().strip() or "Player1", self._parsed_port())
+        if auto_msg:
+            self.var_ghost.set(True)
+            self._set_toast(auto_msg, COLORS["green"])
         snap = self.manager.get_snapshot()
         game = self.manager.read_game_status()
 

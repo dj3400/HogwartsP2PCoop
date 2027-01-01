@@ -491,6 +491,8 @@ class GhostPeer:
             else:
                 self._step_kinematics(dt, t0)
                 if self.initialized and self.host_state:
+                    host_mode = int(self.host_state.get("mode", 1))
+                    host_flying = int(self.host_state.get("flying", 0))
                     self._send(
                         {
                             "t": "state",
@@ -503,8 +505,8 @@ class GhostPeer:
                             "roll": 0.0,
                             "speed": round(self.speed, 1),
                             "vz": round(self.vz, 1),
-                            "mode": 1,
-                            "flying": 0,
+                            "mode": host_mode,
+                            "flying": host_flying,
                             "lumos": self.lumos,
                             "hp": 100.0,
                             "alive": 1,
@@ -512,6 +514,7 @@ class GhostPeer:
                             "quest": self.host_state.get("quest", ""),
                             "in_world": int(self.host_state.get("in_world", 0)),
                             "ghost_mode": self.mode,
+                            "play_as": self.host_state.get("play_as", ""),
                         }
                     )
                 if self.my_look_text and (t0 - self.last_look_push >= 6.0):
