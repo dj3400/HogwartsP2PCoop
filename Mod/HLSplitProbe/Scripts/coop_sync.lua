@@ -447,6 +447,34 @@ end
 
 local lastCastOrigin = nil
 local lastCastKey = ""
+local lastLocalMontage = ""
+local function readActiveMontage(pawn)
+  if not valid(pawn) then return "", 0.0, 1.0 end
+  local mpath, mpos, mrate = "", 0.0, 1.0
+  pcall(function()
+    local m = pawn.Mesh
+    if valid(m) and m.GetAnimInstance then
+      local ai = m:GetAnimInstance()
+      if valid(ai) and ai.GetCurrentActiveMontage then
+        local mtg = ai:GetCurrentActiveMontage()
+        if valid(mtg) then
+          local p = app.pathOf(mtg)
+          if p and p ~= "" and not app.isTransient(p) then
+            mpath = p
+            if ai.Montage_GetPosition then
+              mpos = tonumber(ai:Montage_GetPosition(mtg)) or 0.0
+            end
+            if ai.Montage_GetPlayRate then
+              mrate = tonumber(ai:Montage_GetPlayRate(mtg)) or 1.0
+            end
+          end
+        end
+      end
+    end
+  end)
+  return mpath, mpos, mrate
+end
+
 local function emitCast(kind, what, spellToolObj)
   local now = os.clock()
   local clean = normalizeSpellName(what)
@@ -484,9 +512,9 @@ local function emitCast(kind, what, spellToolObj)
   ipc.writeAtomic(
     "local.cast",
     string.format(
-      "seq=%d\nkind=%s\nspell=%s\nox=%.1f\noy=%.1f\noz=%.1f\ntx=%.1f\nty=%.1f\ntz=%.1f\nmuzzle_fx=%s\nproj_fx=%s\nimpact_fx=%s\n",
+      "seq=%d\nkind=%s\nspell=%s\nox=%.1f\noy=%.1f\noz=%.1f\ntx=%.1f\nty=%.1f\ntz=%.1f\nmuzzle_fx=%s\nproj_fx=%s\nimpact_fx=%s\nanim_montage=%s\n",
       castSeq, kind, clean, ox, oy, oz, tx, ty, tz,
-      vfx.muzzle or "", vfx.proj or "", vfx.impact or ""
+      vfx.muzzle or "", vfx.proj or "", vfx.impact or "", lastLocalMontage or ""
     )
   )
   if M.castsSent <= 60 then
@@ -617,11 +645,12 @@ function M.readLocalState(pawn, now, pc)
   local s = {
     x = 0, y = 0, z = 0,
     pitch = 0, yaw = 0, roll = 0,
-    speed = 0, vz = 0,
-    mode = 1, flying = 0, lumos = 0,
+    speed = 0, vx = 0, vy = 0, vz = 0,
+    mode = 1, flying = 0, crouching = 0, lumos = 0,
     hp = 100, alive = 1,
     in_world = 0,
     level = "", quest = "",
+    anim_montage = "", anim_pos = 0.0, anim_rate = 1.0,
     enemy_ok = 0, enemy_x = 0, enemy_y = 0, enemy_z = 0,
     cam_ok = 0, cam_x = 0, cam_y = 0, cam_z = 0, cam_pitch = 0, cam_yaw = 0, cam_roll = 0, cam_fov = 90.0,
   }
@@ -657,13 +686,25 @@ function M.readLocalState(pawn, now, pc)
     if valid(cm) then
       local v = cm.Velocity
       if v then
-        s.speed = math.sqrt(v.X * v.X + v.Y * v.Y)
-        s.vz = v.Z
+        s.vx = v.X or 0
+        s.vy = v.Y or 0
+        s.speed = math.sqrt(s.vx * s.vx + s.vy * s.vy)
+        s.vz = v.Z or 0
       end
       s.mode = tonumber(cm.MovementMode) or 1
       if s.mode == 5 or s.speed > 900 then s.flying = 1 end
+      if cm.IsCrouching and cm:IsCrouching() then s.crouching = 1 end
     end
   end)
+  pcall(function()
+    if pawn.bIsCrouched == true then s.crouching = 1 end
+  end)
+
+  local mpath, mpos, mrate = readActiveMontage(pawn)
+  s.anim_montage = mpath
+  s.anim_pos = mpos
+  s.anim_rate = mrate
+  lastLocalMontage = mpath
 
   s.lumos = checkLumosActive(lastWandObj)
 
@@ -716,12 +757,14 @@ function M.writeLocalState(s)
     "local.state",
     string.format(
       "x=%.1f\ny=%.1f\nz=%.1f\npitch=%.1f\nyaw=%.1f\nroll=%.1f\n"
-        .. "speed=%.1f\nvz=%.1f\nmode=%d\nflying=%d\nlumos=%d\nhp=%.1f\nalive=%d\n"
-        .. "in_world=%d\nlevel=%s\nquest=%s\nenemy_ok=%d\nenemy_x=%.1f\nenemy_y=%.1f\nenemy_z=%.1f\n"
+        .. "speed=%.1f\nvx=%.1f\nvy=%.1f\nvz=%.1f\nmode=%d\nflying=%d\ncrouching=%d\nlumos=%d\nhp=%.1f\nalive=%d\n"
+        .. "in_world=%d\nlevel=%s\nquest=%s\nanim_montage=%s\nanim_pos=%.2f\nanim_rate=%.2f\n"
+        .. "enemy_ok=%d\nenemy_x=%.1f\nenemy_y=%.1f\nenemy_z=%.1f\n"
         .. "cam_ok=%d\ncam_x=%.1f\ncam_y=%.1f\ncam_z=%.1f\ncam_pitch=%.2f\ncam_yaw=%.2f\ncam_roll=%.2f\ncam_fov=%.1f\n",
       s.x, s.y, s.z, s.pitch, s.yaw, s.roll,
-      s.speed, s.vz, s.mode, s.flying, s.lumos, s.hp, s.alive,
-      s.in_world, s.level, s.quest, s.enemy_ok, s.enemy_x, s.enemy_y, s.enemy_z,
+      s.speed, s.vx or 0, s.vy or 0, s.vz, s.mode, s.flying, s.crouching or 0, s.lumos, s.hp, s.alive,
+      s.in_world, s.level, s.quest, s.anim_montage or "", s.anim_pos or 0, s.anim_rate or 1,
+      s.enemy_ok, s.enemy_x, s.enemy_y, s.enemy_z,
       s.cam_ok or 0, s.cam_x or 0, s.cam_y or 0, s.cam_z or 0,
       s.cam_pitch or 0, s.cam_yaw or 0, s.cam_roll or 0, s.cam_fov or 90.0
     )

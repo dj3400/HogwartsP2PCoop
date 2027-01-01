@@ -152,6 +152,12 @@ function M.readPeersState()
           quest = cols[21] or "",
           ghost_mode = cols[22] or "",
           play_as = cols[23] or "",
+          vx = tonumber(cols[24]) or 0,
+          vy = tonumber(cols[25]) or 0,
+          crouching = tonumber(cols[26]) or 0,
+          anim_montage = cols[27] or "",
+          anim_pos = tonumber(cols[28]) or 0,
+          anim_rate = tonumber(cols[29]) or 1,
         }
       end
     end
@@ -188,6 +194,7 @@ function M.readPeersCasts()
           muzzle_fx = cols[11] or "",
           proj_fx = cols[12] or "",
           impact_fx = cols[13] or "",
+          anim_montage = cols[14] or "",
         }
       end
     else

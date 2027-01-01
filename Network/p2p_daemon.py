@@ -150,9 +150,12 @@ class PeerRecord:
             "yaw": 0.0,
             "roll": 0.0,
             "speed": 0.0,
+            "vx": 0.0,
+            "vy": 0.0,
             "vz": 0.0,
             "mode": 1,
             "flying": 0,
+            "crouching": 0,
             "lumos": 0,
             "hp": 100.0,
             "alive": 1,
@@ -165,6 +168,9 @@ class PeerRecord:
             "enemy_z": 0.0,
             "ghost_mode": "",
             "play_as": "",
+            "anim_montage": "",
+            "anim_pos": 0.0,
+            "anim_rate": 1.0,
         }
         self.look_reassembler = LookReassembler()
         self.look_version: int = 0
@@ -181,6 +187,7 @@ class PeerRecord:
         self.last_cast_mfx: str = ""
         self.last_cast_pfx: str = ""
         self.last_cast_ifx: str = ""
+        self.last_cast_anim: str = ""
         self.last_dmg_seq: int = 0
         self.last_dmg: Optional[Dict[str, Any]] = None
         self.last_antigrav_seq: int = 0
@@ -221,6 +228,8 @@ class GhostPeer:
         self.z: float = 0.0
         self.yaw: float = 0.0
         self.speed: float = 0.0
+        self.vx: float = 0.0
+        self.vy: float = 0.0
         self.vz: float = 0.0
         self.lumos: int = 0
         self.initialized: bool = False
@@ -287,6 +296,7 @@ class GhostPeer:
         spell: str,
         target: Optional[Tuple[float, float, float]] = None,
         deal_dmg: float = 0.0,
+        anim_montage: str = "",
     ) -> None:
         if self.peer_id is None:
             return
@@ -297,6 +307,7 @@ class GhostPeer:
             "seq": self.cast_seq,
             "kind": kind,
             "spell": spell,
+            "am": anim_montage,
         }
         if target is not None:
             pkt["tx"], pkt["ty"], pkt["tz"] = round(target[0], 1), round(target[1], 1), round(target[2], 1)
@@ -363,14 +374,15 @@ class GhostPeer:
                     if self.mode in ("follow", "mirror"):
                         kind = str(msg.get("kind", "light"))
                         spell = str(msg.get("spell", "GhostCast"))
+                        am = str(msg.get("am", ""))
                         if kind in ("utility", "lumos", "protego"):
-                            self._emit_cast(kind, spell, target=None, deal_dmg=0.0)
+                            self._emit_cast(kind, spell, target=None, deal_dmg=0.0, anim_montage=am)
                         else:
                             target = self._enemy_target()
                             if target is not None:
                                 self.yaw = (math.degrees(math.atan2(target[1] - self.y, target[0] - self.x)) - 90.0) % 360.0
                             dmg = 18.0 if (target is not None and kind == "light") else (35.0 if (target is not None and kind == "heavy") else 0.0)
-                            self._emit_cast(kind, spell, target=target, deal_dmg=dmg)
+                            self._emit_cast(kind, spell, target=target, deal_dmg=dmg, anim_montage=am)
             elif mtype == "ping":
                 self._send({"t": "pong", "pid": self.peer_id, "ts": msg.get("ts", 0)})
 
@@ -476,8 +488,11 @@ class GhostPeer:
                 self.z += (tz - self.z) * min(1.0, dt * 8.0)
             self.yaw = (hyaw + 180.0) % 360.0
 
-        self.speed = math.hypot(self.x - prev_x, self.y - prev_y) / max(dt, 1e-3)
-        self.vz = (self.z - prev_z) / max(dt, 1e-3)
+        inv_dt = 1.0 / max(dt, 1e-3)
+        self.vx = (self.x - prev_x) * inv_dt
+        self.vy = (self.y - prev_y) * inv_dt
+        self.speed = math.hypot(self.vx, self.vy)
+        self.vz = (self.z - prev_z) * inv_dt
 
     def _run(self) -> None:
         dt = 1.0 / STATE_HZ
@@ -493,6 +508,8 @@ class GhostPeer:
                 if self.initialized and self.host_state:
                     host_mode = int(self.host_state.get("mode", 1))
                     host_flying = int(self.host_state.get("flying", 0))
+                    host_crouch = int(self.host_state.get("crouching", 0))
+                    mirror_anim = self.mode in ("follow", "mirror")
                     self._send(
                         {
                             "t": "state",
@@ -504,9 +521,12 @@ class GhostPeer:
                             "yaw": round(self.yaw, 1),
                             "roll": 0.0,
                             "speed": round(self.speed, 1),
+                            "vx": round(self.vx, 1),
+                            "vy": round(self.vy, 1),
                             "vz": round(self.vz, 1),
                             "mode": host_mode,
                             "flying": host_flying,
+                            "crouching": host_crouch,
                             "lumos": self.lumos,
                             "hp": 100.0,
                             "alive": 1,
@@ -515,6 +535,9 @@ class GhostPeer:
                             "in_world": int(self.host_state.get("in_world", 0)),
                             "ghost_mode": self.mode,
                             "play_as": self.host_state.get("play_as", ""),
+                            "anim_montage": str(self.host_state.get("anim_montage", "")) if mirror_anim else "",
+                            "anim_pos": float(self.host_state.get("anim_pos", 0.0)) if mirror_anim else 0.0,
+                            "anim_rate": float(self.host_state.get("anim_rate", 1.0)) if mirror_anim else 1.0,
                         }
                     )
                 if self.my_look_text and (t0 - self.last_look_push >= 6.0):
@@ -596,14 +619,21 @@ class P2PDaemon:
             "yaw": 0.0,
             "roll": 0.0,
             "speed": 0.0,
+            "vx": 0.0,
+            "vy": 0.0,
             "vz": 0.0,
             "mode": 1,
             "flying": 0,
+            "crouching": 0,
             "lumos": 0,
             "hp": 100.0,
             "alive": 1,
             "level": "",
             "quest": "",
+            "play_as": "",
+            "anim_montage": "",
+            "anim_pos": 0.0,
+            "anim_rate": 1.0,
             "in_world": 0,
             "enemy_ok": 0,
             "enemy_x": 0.0,
@@ -664,13 +694,13 @@ class P2PDaemon:
         atomic_write(look_path, f"peer_ver={ver}\n" + text)
 
     def _update_peer_state(self, peer: PeerRecord, msg: Dict[str, Any]) -> None:
-        for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vz", "hp", "enemy_x", "enemy_y", "enemy_z"):
+        for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vx", "vy", "vz", "hp", "enemy_x", "enemy_y", "enemy_z", "anim_pos", "anim_rate"):
             if k in msg:
                 peer.state[k] = float(msg[k])
-        for k in ("mode", "flying", "lumos", "alive", "in_world", "enemy_ok"):
+        for k in ("mode", "flying", "crouching", "lumos", "alive", "in_world", "enemy_ok"):
             if k in msg:
                 peer.state[k] = int(msg[k])
-        for k in ("level", "quest", "ghost_mode", "play_as"):
+        for k in ("level", "quest", "ghost_mode", "play_as", "anim_montage"):
             if k in msg:
                 peer.state[k] = str(msg[k])
 
@@ -749,6 +779,7 @@ class P2PDaemon:
                 peer.last_cast_mfx = str(msg.get("mfx", ""))
                 peer.last_cast_pfx = str(msg.get("pfx", ""))
                 peer.last_cast_ifx = str(msg.get("ifx", ""))
+                peer.last_cast_anim = str(msg.get("am", ""))
                 relay = dict(msg)
                 relay["pid"] = pid
                 self._broadcast(relay, exclude_pid=pid)
@@ -850,6 +881,7 @@ class P2PDaemon:
                     peer.last_cast_mfx = str(msg.get("mfx", ""))
                     peer.last_cast_pfx = str(msg.get("pfx", ""))
                     peer.last_cast_ifx = str(msg.get("ifx", ""))
+                    peer.last_cast_anim = str(msg.get("am", ""))
             elif mtype == "dmg":
                 pid = int(msg.get("pid", -1))
                 if pid in self.peers:
@@ -907,19 +939,19 @@ class P2PDaemon:
     def _read_game_ipc(self, now: float) -> None:
         kv = read_kv_file(self.ipc_dir / "local.state")
         if kv:
-            for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vz", "hp", "enemy_x", "enemy_y", "enemy_z"):
+            for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vx", "vy", "vz", "hp", "enemy_x", "enemy_y", "enemy_z", "anim_pos", "anim_rate"):
                 if k in kv:
                     try:
                         self.local_state[k] = float(kv[k])
                     except ValueError:
                         pass
-            for k in ("mode", "flying", "lumos", "alive", "in_world", "enemy_ok"):
+            for k in ("mode", "flying", "crouching", "lumos", "alive", "in_world", "enemy_ok"):
                 if k in kv:
                     try:
                         self.local_state[k] = int(float(kv[k]))
                     except ValueError:
                         pass
-            for k in ("level", "quest"):
+            for k in ("level", "quest", "anim_montage"):
                 if k in kv:
                     self.local_state[k] = kv[k]
 
@@ -968,6 +1000,7 @@ class P2PDaemon:
                             "mfx": cast_kv.get("muzzle_fx", ""),
                             "pfx": cast_kv.get("proj_fx", ""),
                             "ifx": cast_kv.get("impact_fx", ""),
+                            "am": cast_kv.get("anim_montage", ""),
                         }
                     )
 
@@ -1094,12 +1127,15 @@ class P2PDaemon:
             safe_lvl = str(s.get("level", "")).replace("|", "_")
             safe_q = str(s.get("quest", "")).replace("|", "_")
             safe_pa = str(s.get("play_as", "")).replace("|", "_")
+            safe_am = str(s.get("anim_montage", "")).replace("|", "_")
             lines.append(
                 f"peer={pid}|{safe_name}|{s['x']:.1f}|{s['y']:.1f}|{s['z']:.1f}|"
                 f"{s['pitch']:.1f}|{s['yaw']:.1f}|{s['roll']:.1f}|{s['speed']:.1f}|{s['vz']:.1f}|"
                 f"{int(s['mode'])}|{int(s['flying'])}|{int(s.get('lumos', 0))}|{s['hp']:.1f}|{int(s['alive'])}|"
                 f"{int(s['in_world'])}|{p.look_version}|{p.rtt_ms:.0f}|{1 if p.is_ghost else 0}|"
-                f"{safe_lvl}|{safe_q}|{s.get('ghost_mode', '')}|{safe_pa}"
+                f"{safe_lvl}|{safe_q}|{s.get('ghost_mode', '')}|{safe_pa}|"
+                f"{float(s.get('vx', 0.0)):.1f}|{float(s.get('vy', 0.0)):.1f}|{int(s.get('crouching', 0))}|"
+                f"{safe_am}|{float(s.get('anim_pos', 0.0)):.2f}|{float(s.get('anim_rate', 1.0)):.2f}"
             )
             if p.last_cast_seq > 0:
                 cast_lines.append(
@@ -1109,7 +1145,8 @@ class P2PDaemon:
                     f"{p.last_cast_spell.replace('|', '_')}|"
                     f"{p.last_cast_mfx.replace('|', '_')}|"
                     f"{p.last_cast_pfx.replace('|', '_')}|"
-                    f"{p.last_cast_ifx.replace('|', '_')}"
+                    f"{p.last_cast_ifx.replace('|', '_')}|"
+                    f"{p.last_cast_anim.replace('|', '_')}"
                 )
             if p.last_dmg is not None and p.last_dmg_seq > 0:
                 d = p.last_dmg

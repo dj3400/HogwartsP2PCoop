@@ -339,32 +339,43 @@ function M.playCast(world, pid, ev)
   rec.castsPlayed = (rec.castsPlayed or 0) + 1
 
   -- Synchronized cast animation keyed to the exact same replicated event_id
+  -- Prefer the exact UAnimMontage asset path sent by the caster when available!
   local clip = nil
-  local tryKinds = (kind == "utility") and { "light" } or { kind, "light" }
-  for _, k in ipairs(tryKinds) do
-    local list = {}
-    for i = 1, 8 do
-      local p = (rec.look and rec.look["cast." .. k .. "." .. i]) or (app.CAST_CLIPS[k] and app.CAST_CLIPS[k][i])
-      if not p then break end
-      list[#list + 1] = p
+  if ev.anim_montage and ev.anim_montage ~= "" then
+    local mtg = castClipCache[ev.anim_montage]
+    if not (mtg and valid(mtg)) then
+      mtg = loadAsset(ev.anim_montage)
+      castClipCache[ev.anim_montage] = mtg
     end
-    if #list > 0 then
-      rec.castN = (rec.castN or 0) % #list + 1
-      for offset = 0, #list - 1 do
-        local idx = ((rec.castN + offset - 1) % #list) + 1
-        local p = list[idx]
-        local c = castClipCache[p]
-        if not (c and valid(c)) then
-          c = loadAsset(p)
-          castClipCache[p] = c
-        end
-        if c and valid(c) then
-          clip = c
-          break
+    if valid(mtg) then clip = mtg end
+  end
+  if not valid(clip) then
+    local tryKinds = (kind == "utility") and { "light" } or { kind, "light" }
+    for _, k in ipairs(tryKinds) do
+      local list = {}
+      for i = 1, 8 do
+        local p = (rec.look and rec.look["cast." .. k .. "." .. i]) or (app.CAST_CLIPS[k] and app.CAST_CLIPS[k][i])
+        if not p then break end
+        list[#list + 1] = p
+      end
+      if #list > 0 then
+        rec.castN = (rec.castN or 0) % #list + 1
+        for offset = 0, #list - 1 do
+          local idx = ((rec.castN + offset - 1) % #list) + 1
+          local p = list[idx]
+          local c = castClipCache[p]
+          if not (c and valid(c)) then
+            c = loadAsset(p)
+            castClipCache[p] = c
+          end
+          if c and valid(c) then
+            clip = c
+            break
+          end
         end
       end
+      if clip then break end
     end
-    if clip then break end
   end
 
   if clip then
@@ -468,6 +479,34 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         if c and c.seq and c.seq ~= (rec.lastCastSeq or 0) then
           rec.lastCastSeq = c.seq
           M.playCast(world, pdata.pid, c)
+        end
+
+        -- Sync exact active UAnimMontage on SkeletalMeshActor proxies (dodges, potions, spells, emotes)
+        local rMtg = pdata.anim_montage or ""
+        if rMtg ~= "" and rMtg ~= (rec.activeMontage or "") then
+          local mtgObj = castClipCache[rMtg]
+          if not (mtgObj and valid(mtgObj)) then
+            mtgObj = loadAsset(rMtg)
+            castClipCache[rMtg] = mtgObj
+          end
+          if valid(mtgObj) then
+            local len = 0.85
+            pcall(function() len = mtgObj.SequenceLength end)
+            local rate = (tonumber(pdata.anim_rate) and tonumber(pdata.anim_rate) > 0.05) and tonumber(pdata.anim_rate) or 1.0
+            local okM = pcall(function()
+              local m = rec.head.SkeletalMeshComponent
+              m:SetAnimationMode(1)
+              m:PlayAnimation(mtgObj, false)
+              m:SetPlayRate(rate)
+            end)
+            if okM then
+              rec.activeMontage = rMtg
+              rec.playing, rec.playingAt, rec.rate = "montage", nil, rate
+              rec.castTicks = math.max(5, math.ceil((tonumber(len) or 0.85) / (TICK_DT * rate)))
+            end
+          end
+        elseif rMtg == "" then
+          rec.activeMontage = ""
         end
 
         -- Smooth velocity + hysteresis prevents choppy animation restarts!

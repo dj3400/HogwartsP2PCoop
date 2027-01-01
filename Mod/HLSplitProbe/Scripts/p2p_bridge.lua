@@ -12,10 +12,12 @@
 --     no controller/keyboard hijack) and is driven smoothly by the remote peer.
 -- ============================================================================
 
-local ipc       = require("ipc")
-local sync      = require("coop_sync")
-local spellRep  = require("spell_replication")
-local antigrav  = require("antigravity_spell")
+local ipc         = require("ipc")
+local app         = require("appearance")
+local sync        = require("coop_sync")
+local spellAssets = require("spell_assets")
+local spellRep    = require("spell_replication")
+local antigrav    = require("antigravity_spell")
 
 local M = {}
 
@@ -41,6 +43,11 @@ local activePeerPos   = nil
 local activePeerYaw   = 0.0
 local activePeerGhost = false
 local activePeerGMode = ""
+local activeGuestCrouch = 0
+local activeMontagePath = ""
+local activeMontageObj  = nil
+local activeMontagePos  = 0.0
+local castClipIndex     = 0
 local lastCastSeq     = 0
 local castsPlayed     = 0
 
@@ -167,6 +174,111 @@ local function writeModStatus(state)
   ipc.writeAtomic("mod_status.json", json)
 end
 
+-- Play an exact UAnimMontage on the real Biped_Player without breaking its AnimBlueprint!
+local function playGuestMontage(guestPawn, montagePath, startPos, playRate)
+  if not (valid(guestPawn) and montagePath and montagePath ~= "") then return false end
+  local mtg = spellAssets.loadAsset(montagePath)
+  if not valid(mtg) then return false end
+  local rate = (tonumber(playRate) and tonumber(playRate) > 0.05) and tonumber(playRate) or 1.0
+  local pos  = math.max(0.0, tonumber(startPos) or 0.0)
+  local played = false
+
+  pcall(function()
+    local mesh = guestPawn.Mesh
+    if valid(mesh) and mesh.GetAnimInstance then
+      local ai = mesh:GetAnimInstance()
+      if valid(ai) and ai.Montage_Play then
+        ai:Montage_Play(mtg, rate, 0, pos, true)
+        played = true
+      end
+    end
+  end)
+  if not played then
+    pcall(function()
+      if guestPawn.PlayAnimMontage then
+        guestPawn:PlayAnimMontage(mtg, rate, FName("None"))
+        played = true
+      end
+    end)
+  end
+  if played then
+    activeMontagePath = montagePath
+    activeMontageObj  = mtg
+    activeMontagePos  = pos
+  end
+  return played
+end
+
+-- Sync continuous montage state (start, restart, play rate, drift correction, stop)
+local function syncGuestMontage(guestPawn, montagePath, remotePos, remoteRate)
+  if not valid(guestPawn) then return end
+  local mpath = tostring(montagePath or "")
+  local rpos  = math.max(0.0, tonumber(remotePos) or 0.0)
+  local rrate = (tonumber(remoteRate) and tonumber(remoteRate) > 0.05) and tonumber(remoteRate) or 1.0
+
+  if mpath == "" then
+    if activeMontagePath ~= "" and valid(activeMontageObj) then
+      pcall(function()
+        local mesh = guestPawn.Mesh
+        if valid(mesh) and mesh.GetAnimInstance then
+          local ai = mesh:GetAnimInstance()
+          if valid(ai) and ai.Montage_Stop then
+            ai:Montage_Stop(0.15, activeMontageObj)
+          end
+        end
+      end)
+    end
+    activeMontagePath = ""
+    activeMontageObj  = nil
+    activeMontagePos  = 0.0
+    return
+  end
+
+  local restarted = (mpath == activeMontagePath) and (rpos + 0.25 < activeMontagePos)
+  if mpath ~= activeMontagePath or restarted or not valid(activeMontageObj) then
+    playGuestMontage(guestPawn, mpath, rpos, rrate)
+    return
+  end
+
+  -- Keep play rate & playback position tightly synced without snapping
+  pcall(function()
+    local mesh = guestPawn.Mesh
+    if valid(mesh) and mesh.GetAnimInstance then
+      local ai = mesh:GetAnimInstance()
+      if valid(ai) then
+        if ai.Montage_SetPlayRate then ai:Montage_SetPlayRate(activeMontageObj, rrate) end
+        if ai.Montage_GetPosition and ai.Montage_SetPosition then
+          local curPos = tonumber(ai:Montage_GetPosition(activeMontageObj)) or rpos
+          if math.abs(curPos - rpos) > 0.25 then
+            ai:Montage_SetPosition(activeMontageObj, rpos)
+          end
+        end
+      end
+    end
+  end)
+  activeMontagePos = rpos
+end
+
+-- Fallback spell-cast animation when a cast arrives without an explicit UAnimMontage
+local function playGuestCastFallback(guestPawn, kind)
+  if not valid(guestPawn) then return end
+  local k = (kind == "utility") and "light" or (kind or "light")
+  local list = (app.CAST_CLIPS and app.CAST_CLIPS[k]) or (app.CAST_CLIPS and app.CAST_CLIPS.light)
+  if not (list and #list > 0) then return end
+  castClipIndex = (castClipIndex % #list) + 1
+  local clip = spellAssets.loadAsset(list[castClipIndex])
+  if not valid(clip) then return end
+  pcall(function()
+    local mesh = guestPawn.Mesh
+    if valid(mesh) and mesh.GetAnimInstance then
+      local ai = mesh:GetAnimInstance()
+      if valid(ai) and ai.PlaySlotAnimationAsDynamicMontage then
+        ai:PlaySlotAnimationAsDynamicMontage(clip, FName("UpperBody"), 0.12, 0.18, 1.0, 1, -1.0, 0.0)
+      end
+    end
+  end)
+end
+
 -- Drive HLSplitProbe's real 2nd Biped_Player pawn to match the remote Tailscale peer
 local function driveGuestPawn(world, guestPawn, guestPc, pdata, castsMap)
   if not (valid(guestPawn) and pdata) then return end
@@ -206,34 +318,53 @@ local function driveGuestPawn(world, guestPawn, guestPc, pdata, castsMap)
     end
   end)
 
-  -- 2. Feed velocity + control rotation so the real Biped_Player AnimBP plays walk/run/fall/fly natively!
+  -- 2. Feed true 3D velocity, crouch, movement mode & control rotation so native AnimBP matches 1:1!
   pcall(function()
     local cm = guestPawn.CharacterMovement
     if valid(cm) then
+      local vx = tonumber(pdata.vx) or 0.0
+      local vy = tonumber(pdata.vy) or 0.0
       local sp = tonumber(pdata.speed) or 0.0
       local vz = tonumber(pdata.vz) or 0.0
-      local yawRad = math.rad(activePeerYaw)
-      cm.Velocity = {
-        X = math.cos(yawRad) * sp,
-        Y = math.sin(yawRad) * sp,
-        Z = vz,
-      }
-      if pdata.flying == 1 then
+      if math.abs(vx) < 0.5 and math.abs(vy) < 0.5 and sp > 5.0 then
+        local yawRad = math.rad(activePeerYaw)
+        vx = math.cos(yawRad) * sp
+        vy = math.sin(yawRad) * sp
+      end
+      cm.Velocity = { X = vx, Y = vy, Z = vz }
+      if pdata.flying == 1 or pdata.mode == 5 then
         if cm.SetMovementMode then cm:SetMovementMode(5, 0) end -- MOVE_Flying
-      elseif math.abs(vz) > 120.0 then
+      elseif pdata.mode == 3 or math.abs(vz) > 120.0 then
         if cm.SetMovementMode then cm:SetMovementMode(3, 0) end -- MOVE_Falling
       else
         if cm.SetMovementMode then cm:SetMovementMode(1, 0) end -- MOVE_Walking
       end
     end
   end)
+
+  -- Sync crouch / stealth stance
+  local wantCrouch = (tonumber(pdata.crouching) or 0) == 1 and 1 or 0
+  if wantCrouch ~= activeGuestCrouch then
+    activeGuestCrouch = wantCrouch
+    pcall(function()
+      if wantCrouch == 1 and guestPawn.Crouch then
+        guestPawn:Crouch(false)
+      elseif wantCrouch == 0 and guestPawn.UnCrouch then
+        guestPawn:UnCrouch(false)
+      end
+    end)
+  end
+
   pcall(function()
     if valid(guestPc) and guestPc.SetControlRotation then
       guestPc:SetControlRotation({ Pitch = pdata.pitch or 0.0, Yaw = activePeerYaw, Roll = 0.0 })
     end
   end)
 
-  -- 3. Sync "Play as" NPC preset & Display Name if changed
+  -- 3. Sync exact active UAnimMontage (spell casts, dodges, potions, emotes, broom mount, hit reactions!)
+  syncGuestMontage(guestPawn, pdata.anim_montage, pdata.anim_pos, pdata.anim_rate)
+
+  -- 4. Sync "Play as" NPC preset & Display Name if changed
   local remoteFace = (pdata.play_as and pdata.play_as ~= "" and pdata.play_as ~= "none") and pdata.play_as or nil
   if remoteFace ~= activePeerFace then
     activePeerFace = remoteFace
@@ -249,14 +380,13 @@ local function driveGuestPawn(world, guestPawn, guestPc, pdata, castsMap)
     end
   end
 
-  -- 4. Replicate remote peer's Niagara/Cascade spell casts from HL_HER()'s WandSocket!
+  -- 5. Replicate remote peer's Niagara/Cascade spell casts + exact cast montage on HL_HER()!
   local castEv = castsMap and castsMap[pdata.pid] or nil
   if castEv and castEv.seq and castEv.seq ~= lastCastSeq then
     lastCastSeq = castEv.seq
     castProxyRec.pid = pdata.pid
     castProxyRec.pos = { X = nextPos.X, Y = nextPos.Y, Z = nextPos.Z - 88.0 }
     castProxyRec.yaw = pdata.yaw or 0.0
-    -- Provide a lightweight head wrapper exposing SkeletalMeshComponent = guestPawn.Mesh
     local mesh = nil
     pcall(function() mesh = guestPawn.Mesh end)
     castProxyRec.head = valid(mesh) and {
@@ -266,6 +396,12 @@ local function driveGuestPawn(world, guestPawn, guestPc, pdata, castsMap)
     local okCast = spellRep.handleReplicatedCast(world, castProxyRec, castEv)
     if okCast then
       castsPlayed = castsPlayed + 1
+      -- Play exact spell-casting montage if captured, else UpperBody dynamic montage fallback
+      if castEv.anim_montage and castEv.anim_montage ~= "" then
+        playGuestMontage(guestPawn, castEv.anim_montage, 0.0, 1.0)
+      elseif activeMontagePath == "" then
+        playGuestCastFallback(guestPawn, castEv.kind)
+      end
     end
   end
 end
@@ -451,6 +587,10 @@ function M.start(bridgeApi)
               activePeerFace = nil
               activePeerGhost = false
               activePeerGMode = ""
+              activeGuestCrouch = 0
+              activeMontagePath = ""
+              activeMontageObj = nil
+              activeMontagePos = 0.0
               if api and api.isJoined and api.isJoined() and not (api.isBusy and api.isBusy()) then
                 ipc.log("P2P Bridge: remote peer disconnected -> cleanly leaving P2P guest")
                 pcall(api.leaveP2P)
