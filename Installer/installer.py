@@ -279,6 +279,7 @@ def install_mod(
 
     dest_win64 = win64_mods / MOD_FOLDER_NAME
     dest_root = root_mods / MOD_FOLDER_NAME
+    dest_split_ue4ss = win64 / "ue4ss" / "Mods" / "HLSplitProbe"
 
     try:
         emit(f"Installing mod files to {dest_win64} ...")
@@ -288,6 +289,19 @@ def install_mod(
         emit(f"Mirroring mod files to {dest_root} ...")
         c2 = _copy_mod_tree(src_root, dest_root)
         emit(f"  Copied {c2} files to Mods\\{MOD_FOLDER_NAME}")
+
+        # Install HLSplitProbe (Split-Screen v115 converted to Tailscale P2P Online)
+        split_src = src_root / "Mod" / "HLSplitProbe"
+        if split_src.is_dir():
+            emit(f"Installing HLSplitProbe Tailscale P2P mod to {dest_split_ue4ss} ...")
+            dest_split_ue4ss.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(split_src, dest_split_ue4ss, dirs_exist_ok=True)
+            net_src = src_root / "Network"
+            if net_src.is_dir():
+                (dest_split_ue4ss / "Network").mkdir(parents=True, exist_ok=True)
+                for py_file in net_src.glob("*.py"):
+                    shutil.copy2(py_file, dest_split_ue4ss / "Network" / py_file.name)
+            emit("  Installed HLSplitProbe (real Biped_Player + Tailscale P2P Bridge)")
 
         # Remove stale mods.txt if present (enabled.txt is cleaner and avoids UTF-8 BOM issues)
         for mods_dir in (win64_mods, root_mods):

@@ -22,6 +22,8 @@ import math
 import os
 import signal
 import socket
+import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -162,6 +164,7 @@ class PeerRecord:
             "enemy_y": 0.0,
             "enemy_z": 0.0,
             "ghost_mode": "",
+            "play_as": "",
         }
         self.look_reassembler = LookReassembler()
         self.look_version: int = 0
@@ -664,7 +667,7 @@ class P2PDaemon:
         for k in ("mode", "flying", "lumos", "alive", "in_world", "enemy_ok"):
             if k in msg:
                 peer.state[k] = int(msg[k])
-        for k in ("level", "quest", "ghost_mode"):
+        for k in ("level", "quest", "ghost_mode", "play_as"):
             if k in msg:
                 peer.state[k] = str(msg[k])
 
@@ -933,6 +936,10 @@ class P2PDaemon:
             self._broadcast_local_look()
             self.last_look_broadcast = now
 
+        pa_kv = read_kv_file(self.ipc_dir / "local.playas")
+        if pa_kv and "face" in pa_kv:
+            self.local_state["play_as"] = pa_kv.get("face", "")
+
         cast_kv = read_kv_file(self.ipc_dir / "local.cast")
         if cast_kv and "seq" in cast_kv:
             try:
@@ -1083,12 +1090,13 @@ class P2PDaemon:
             safe_name = p.name.replace("|", "_").replace("\n", "")
             safe_lvl = str(s.get("level", "")).replace("|", "_")
             safe_q = str(s.get("quest", "")).replace("|", "_")
+            safe_pa = str(s.get("play_as", "")).replace("|", "_")
             lines.append(
                 f"peer={pid}|{safe_name}|{s['x']:.1f}|{s['y']:.1f}|{s['z']:.1f}|"
                 f"{s['pitch']:.1f}|{s['yaw']:.1f}|{s['roll']:.1f}|{s['speed']:.1f}|{s['vz']:.1f}|"
                 f"{int(s['mode'])}|{int(s['flying'])}|{int(s.get('lumos', 0))}|{s['hp']:.1f}|{int(s['alive'])}|"
                 f"{int(s['in_world'])}|{p.look_version}|{p.rtt_ms:.0f}|{1 if p.is_ghost else 0}|"
-                f"{safe_lvl}|{safe_q}|{s.get('ghost_mode', '')}"
+                f"{safe_lvl}|{safe_q}|{s.get('ghost_mode', '')}|{safe_pa}"
             )
             if p.last_cast_seq > 0:
                 cast_lines.append(
@@ -1273,6 +1281,53 @@ class P2PDaemon:
                 pass
 
 
+def get_tailscale_status() -> Dict[str, Any]:
+    """
+    Query local Tailscale CLI (`tailscale status --json`) for this PC's Tailscale IPv4
+    and all online Tailnet peers so P2P discovery works seamlessly over Tailscale!
+    """
+    result: Dict[str, Any] = {"self_ip": None, "self_dns": "", "peers": []}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            creationflags=creationflags,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return result
+        data = json.loads(proc.stdout)
+        self_info = data.get("Self") or {}
+        for ip in self_info.get("TailscaleIPs") or []:
+            if ":" not in str(ip):
+                result["self_ip"] = str(ip)
+                break
+        result["self_dns"] = str(self_info.get("DNSName") or "").rstrip(".")
+        peer_map = data.get("Peer") or {}
+        for _, pinfo in peer_map.items():
+            if not isinstance(pinfo, dict):
+                continue
+            ipv4 = None
+            for ip in pinfo.get("TailscaleIPs") or []:
+                if ":" not in str(ip):
+                    ipv4 = str(ip)
+                    break
+            if ipv4:
+                result["peers"].append(
+                    {
+                        "name": str(pinfo.get("HostName") or ipv4),
+                        "dns": str(pinfo.get("DNSName") or "").rstrip("."),
+                        "ip": ipv4,
+                        "online": bool(pinfo.get("Online", False)),
+                    }
+                )
+    except Exception:
+        pass
+    return result
+
+
 def get_local_ipv4_addresses() -> List[str]:
     """Return all non-loopback, non-link-local IPv4 addresses on this machine."""
     found: List[str] = []
@@ -1337,6 +1392,13 @@ def discover_lan_hosts(
                 hip, hport = h, port
             _safe_send(hip, hport)
             _safe_send(hip, DISCOVERY_PORT)
+
+        # 2b. Probe all online Tailscale peers directly over UDP (broadcast doesn't cross Tailscale!)
+        ts_info = get_tailscale_status()
+        for tpeer in ts_info.get("peers") or []:
+            if tpeer.get("online") and tpeer.get("ip"):
+                _safe_send(tpeer["ip"], port)
+                _safe_send(tpeer["ip"], DISCOVERY_PORT)
 
         # 3. Per-interface /24 broadcast + fast unicast sweep for private LANs
         local_ips = get_local_ipv4_addresses()

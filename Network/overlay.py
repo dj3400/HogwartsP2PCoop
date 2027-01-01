@@ -38,6 +38,7 @@ from p2p_daemon import (  # noqa: E402
     discover_lan_hosts,
     get_lan_ip,
     get_local_ipv4_addresses,
+    get_tailscale_status,
     read_kv_file,
 )
 
@@ -77,7 +78,13 @@ COLORS = {
 
 
 def get_tailscale_ip() -> Optional[str]:
-    """Return a Tailscale IPv4 address (100.64.0.0/10) if present on this machine."""
+    """Return this machine's Tailscale IPv4 address (via Tailscale CLI or 100.64.0.0/10 scan)."""
+    try:
+        ts = get_tailscale_status()
+        if ts.get("self_ip"):
+            return str(ts["self_ip"])
+    except Exception:
+        pass
     try:
         cgnat = ipaddress.ip_network("100.64.0.0/10")
         for ip_str in get_local_ipv4_addresses():
@@ -1085,7 +1092,7 @@ class OverlayApp:
 
         self.lbl_scan_status = tk.Label(
             scan_hdr,
-            text="Scans LAN broadcast + local subnet for open rooms.",
+            text="Scans Tailscale peers + LAN broadcast for open rooms.",
             fg=COLORS["muted"],
             bg=COLORS["panel"],
             font=("Segoe UI", 8),

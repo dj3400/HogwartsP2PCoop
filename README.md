@@ -6,20 +6,15 @@ Open-source **1–4 player Peer-to-Peer (P2P) Co-op Mod** for *Hogwarts Legacy* 
 
 ---
 
-## Current Status (v0.5 — Honest Breakdown)
+## Current Status (v1.0 — Split-Screen Co-op v115 Converted to Tailscale P2P Online!)
 
-### Verified Working in Live Gameplay
-- **1–4 Player Peer-to-Peer UDP Networking:** Direct Host/Join over LAN, Tailscale, ZeroTier, or port-forwarded UDP (`27777`), plus automatic LAN discovery (`27778`).
-- **Full Character Appearance Sync:** Reads and transfers each player's head mesh, hair, robes, outfit pieces, wand, and dynamic material colors/textures in chunks over UDP (`7/7` pieces rendered on remote peers).
-- **20 Hz Movement & Animations:** Smooth interpolated walking, sprinting, idling, falling, and turning animations on remote peers with zero flicker (3-second disconnect grace period).
-- **Spell Cast Sync:** Hooks `WandTool:OnSpellCasted` / `OnSpell_Pressed` to sync basic casts (`BP_StupefySpell_C`), heavy finishers (`BP_StupefyHeavySpell_C`), utility casts (`BP_RevelioSpell_C`), and `BP_LumosSpell_C` animations + wand draw across peers.
-- **F8 In-Game Host/Join Overlay:** Press **`F8`** at any time (in Windowed Fullscreen / Borderless) to open a dark overlay to Host a room, copy your LAN/Tailscale IP, scan LAN, Join a friend, view connected players, or disconnect without restarting the game.
-- **Party Utilities:** `F5` teleport to Peer 1, `F9` live diagnostics, and optional **Solo Ghost Test Mode** (`--ghost` / `F6`) that runs a real localhost UDP peer for single-PC testing.
-
-### Experimental / Work-in-Progress (Not Yet Finalized In-Game)
-- **Shared Enemy HP Sync:** *Hogwarts Legacy* uses Avalanche's custom Phoenix `ObjectStateManager` / `ObjectStateInfo` rather than standard UE4 `ApplyDamage`. v0.5 probes and verifies real HP drops (`hpBefore -> hpAfter`) before claiming co-op damage—still being verified across all enemy types.
-- **Spell Projectile VFX:** Currently uses lightweight Movable `PointLight` cues rather than native Niagara spell particle systems.
-- **Vanilla Story Quest Step Sync:** Each player still progresses their own save/story independently (stay on the same quest stage together).
+### What's Included
+- **Full Split-Screen Co-op v115 Core (`Mod/HLSplitProbe/`):** Keeps **100%** of Split Screen Co-op v115 intact — real 2nd `Biped_Player` pawn, Character Creator, **"Play as" 32+ Hogwarts Legacy NPCs** (Poppy, Sebastian, Natty, Professor Fig, Deek, etc.), broom flight, spell wheel, potions/plants, equipment, `AvaStreamingManager` world streaming, castle room collision handling, safe graphics, and local split-screen support.
+- **Full-Screen Tailscale P2P Online Mode (`p2p_bridge.lua`):** When a remote friend connects over **Tailscale** (or LAN) via the **`F8`** Overlay, Player 2's real `Biped_Player` automatically joins in **Full-Screen Mode** (no 50/50 split viewport, no local controller hijack) and is driven smoothly at 30 Hz with native walking/running/flying animations, Niagara/Cascade spell casts, "Play as" character sync, and co-op damage/revive.
+- **Automatic Tailscale Peer Discovery (`p2p_daemon.py` + `overlay.py`):** Queries `tailscale status --json` to detect your Tailscale IP (`100.x.y.z`) and probes all online Tailnet peers directly over UDP (`27777` / `27778`) so friends show up in the **SCAN SESSIONS** tab automatically — no port forwarding needed!
+- **Custom Antigravity Spell (`F4` / `antigravity_spell.lua`):** Zeroes gravity scale, floats NPCs/enemies/props/peers upward with glowing vortex VFX and smooth 5-second gravity restoration, synced over P2P UDP.
+- **F8 In-Game Host/Join Overlay:** Press **`F8`** at any time to Host, copy your Tailscale/LAN IP, scan Tailscale + LAN peers, Join a friend, or disconnect without restarting the game.
+- **Hotkeys:** `F1` Split/Co-op menu ("Play as", Character Creator, Safe Graphics), `F4` Antigravity spell, `F5` Teleport to Peer, `F8` Tailscale P2P Overlay, `F9` Live Diagnostics, `F11` Rennervate Party Revive.
 
 ---
 

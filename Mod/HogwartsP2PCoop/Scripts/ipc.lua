@@ -151,6 +151,7 @@ function M.readPeersState()
           level = cols[20] or "",
           quest = cols[21] or "",
           ghost_mode = cols[22] or "",
+          play_as = cols[23] or "",
         }
       end
     end

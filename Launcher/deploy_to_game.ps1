@@ -22,6 +22,16 @@ function Copy-ModFiles([string]$DestDir) {
 Copy-ModFiles (Join-Path $RootMods 'HogwartsP2PCoop')
 Copy-ModFiles (Join-Path $Win64Mods 'HogwartsP2PCoop')
 
+# Deploy HLSplitProbe (Split-Screen v115 -> Tailscale P2P Online) to Win64\ue4ss\Mods\HLSplitProbe
+$SplitSrc = Join-Path $SrcRoot 'Mod\HLSplitProbe'
+$SplitDest = Join-Path $Win64 'ue4ss\Mods\HLSplitProbe'
+if (Test-Path $SplitSrc) {
+    New-Item -ItemType Directory -Force -Path $SplitDest | Out-Null
+    Copy-Item -Recurse -Force -Path (Join-Path $SplitSrc '*') -Destination $SplitDest
+    New-Item -ItemType Directory -Force -Path (Join-Path $SplitDest 'Network') | Out-Null
+    Copy-Item -Force -Path (Join-Path $SrcRoot 'Network\*.py') -Destination (Join-Path $SplitDest 'Network')
+}
+
 # Remove mods.txt (PowerShell 5.1 UTF-8 BOM breaks UE4SS parser; enabled.txt is cleaner)
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $RootMods 'mods.txt')
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Win64Mods 'mods.txt')
