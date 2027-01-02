@@ -464,17 +464,7 @@ class GhostPeer:
                     self.yaw = (self.yaw + diff * min(1.0, dt * 10.0)) % 360.0
                 self.z += (tz - self.z) * min(1.0, dt * 10.0)
 
-            # Autonomous combat assist only when host hasn't cast in the last 4s (so solo spell mirroring stays 1:1!)
-            if enemy is not None and self.combat_assist and now >= self.next_combat_cast and (now - self.last_host_cast_at) >= 4.0:
-                self.next_combat_cast = now + 2.5
-                self.yaw = (math.degrees(math.atan2(enemy[1] - self.y, enemy[0] - self.x)) - 90.0) % 360.0
-                heavy = (self.cast_seq % 3 == 2)
-                self._emit_cast(
-                    "heavy" if heavy else "light",
-                    "GhostConfringo" if heavy else "GhostBasicCast",
-                    target=enemy,
-                    deal_dmg=32.0 if heavy else 15.0,
-                )
+            # No unprompted GhostBasicCast/GhostConfringo spam: Ghost mirrors your exact real spells & co-op damage cleanly!
 
         elif self.mode == "orbit":
             sprint_phase = int(now / 6.0) % 2 == 1

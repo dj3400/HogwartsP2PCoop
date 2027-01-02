@@ -47,24 +47,21 @@ local function skeletonOf(o)
 end
 
 local fallbackClips = nil
-local function findFallbackClips()
+local function findFallbackClips(headSkel)
   if fallbackClips then return fallbackClips end
   fallbackClips = {}
-  local best = { idle = -1, walk = -1, jog = -1, run = -1, jump = -1, dodge = -1, crouch_idle = -1, crouch_walk = -1, fly = -1 }
+  local best = { idle = -1, walk = -1, jog = -1, run = -1, crouch_idle = -1, crouch_walk = -1, fly = -1 }
   for _, a in ipairs(FindAllOf("AnimSequence") or {}) do
     pcall(function()
+      if headSkel and skeletonOf(a) ~= headSkel then return end
       local l = a:GetFName():ToString():lower()
-      if not (l:find("stu", 1, true) or l:find("biped", 1, true) or l:find("loco", 1, true) or l:find("hu_", 1, true) or l:find("broom", 1, true)) then return end
-      for _, bad in ipairs({ "cine", "intro", "study", "conv", "_to_", "turn", "start", "stop", "book", "carry", "yawn", "lean", "add" }) do
+      if not (l:find("stu", 1, true) or l:find("biped", 1, true) or l:find("loco", 1, true) or l:find("hu_bm_", 1, true) or l:find("broom", 1, true)) then return end
+      for _, bad in ipairs({ "cine", "intro", "study", "conv", "_to_", "turn", "start", "stop", "book", "carry", "yawn", "lean", "add", "sit", "sleep" }) do
         if l:find(bad, 1, true) then return end
       end
       local kind = nil
       if l:find("broom", 1, true) and (l:find("fly", 1, true) or l:find("idle", 1, true) or l:find("hover", 1, true)) then
         kind = "fly"
-      elseif l:find("dodge", 1, true) or l:find("roll", 1, true) then
-        kind = "dodge"
-      elseif l:find("jump", 1, true) and not l:find("land", 1, true) then
-        kind = "jump"
       elseif (l:find("crouch", 1, true) or l:find("stealth", 1, true)) and l:find("idle", 1, true) then
         kind = "crouch_idle"
       elseif (l:find("crouch", 1, true) or l:find("stealth", 1, true)) and (l:find("walk", 1, true) or l:find("fwd", 1, true)) then
@@ -79,7 +76,7 @@ local function findFallbackClips()
         kind = "run"
       end
       if not kind then return end
-      local sc = 1 + (l:find("stand", 1, true) and 3 or 0) + (l:find("stum", 1, true) and 2 or 0) + (l:find("loop", 1, true) and 1 or 0)
+      local sc = 1 + (l:find("hu_bm_", 1, true) and 4 or 0) + (l:find("stand", 1, true) and 3 or 0) + (l:find("loop", 1, true) and 2 or 0)
       if sc > best[kind] then best[kind], fallbackClips[kind] = sc, a end
     end)
   end
@@ -247,12 +244,12 @@ local function clipFor(rec, kind)
   if rec.clipTried[kind] and now - rec.clipTried[kind].at < 10 then
     return rec.clipTried[kind].clip
   end
+  local headSkel = nil
+  pcall(function() headSkel = app.pathOf(rec.head.SkeletalMeshComponent.SkeletalMesh.Skeleton) end)
   local p = (rec.look and rec.look["anim." .. kind]) or app.OWN_CLIPS[kind]
   local clip = nil
   if p then
     local o = loadAsset(p)
-    local headSkel = nil
-    pcall(function() headSkel = app.pathOf(rec.head.SkeletalMeshComponent.SkeletalMesh.Skeleton) end)
     if o and (not headSkel or skeletonOf(o) == headSkel) then clip = o end
   end
   if clip then
@@ -262,15 +259,13 @@ local function clipFor(rec, kind)
   end
   local fb = nil
   if kind ~= "fall" then
-    local c = findFallbackClips()
+    local c = findFallbackClips(headSkel)
     fb = c[kind]
-      or (kind == "jog" and (c.run or c.walk))
+      or (kind == "jog" and (rec.clipCache.run or c.run or rec.clipCache.walk or c.walk))
       or (kind == "run" and (c.jog or c.walk))
-      or (kind == "jump" and c.fall)
-      or (kind == "dodge" and c.run)
-      or (kind == "crouch_walk" and c.walk)
-      or (kind == "crouch_idle" and c.idle)
-      or (kind == "fly" and c.idle)
+      or (kind == "crouch_walk" and (rec.clipCache.walk or c.walk))
+      or (kind == "crouch_idle" and (rec.clipCache.idle or c.idle))
+      or (kind == "fly" and (rec.clipCache.idle or c.idle))
       or c.idle
     rec.studentRun = (kind == "run" and not c.run)
   end
@@ -302,8 +297,9 @@ local function playAnim(rec, kind, rate)
   end
 end
 
+-- Lumos-only wand light (all residual legacy flash/protego/util orb lights removed!)
 local function updateWandLight(world, rec)
-  local wantLight = (rec.lumos == 1) or ((rec.protegoTicks or 0) > 0) or ((rec.flashTicks or 0) > 0) or ((rec.utilTicks or 0) > 0)
+  local wantLight = (rec.lumos == 1)
   if not wantLight then
     if valid(rec.wandLight) then
       pcall(function() rec.wandLight:K2_DestroyActor() end)
@@ -313,35 +309,11 @@ local function updateWandLight(world, rec)
   end
 
   local lx, ly, lz = getWandWorldPos(rec)
-
   if not valid(rec.wandLight) then
-    rec.wandLight = spawnLightActor(world, { X = lx, Y = ly, Z = lz }, 3800, 480, 0.88, 0.95, 1.0)
+    rec.wandLight = spawnLightActor(world, { X = lx, Y = ly, Z = lz }, 4200, 460, 0.90, 0.95, 1.0)
   end
   if valid(rec.wandLight) then
     setActorTransform(rec.wandLight, { X = lx, Y = ly, Z = lz }, { Pitch = 0, Yaw = 0, Roll = 0 }, false)
-    pcall(function()
-      local lc = rec.wandLight.PointLightComponent or rec.wandLight.LightComponent
-      if valid(lc) then
-        if (rec.protegoTicks or 0) > 0 then
-          lc:SetIntensity(8000)
-          lc:SetAttenuationRadius(340)
-          lc:SetLightColor({ R = 0.18, G = 0.65, B = 1.0, A = 1.0 }, true)
-        elseif (rec.utilTicks or 0) > 0 then
-          lc:SetIntensity(4500)
-          lc:SetAttenuationRadius(360)
-          lc:SetLightColor({ R = 0.68, G = 0.88, B = 1.0, A = 1.0 }, true)
-        elseif (rec.flashTicks or 0) > 0 then
-          local fc = rec.flashColor or { 1.0, 0.55, 0.18 }
-          lc:SetIntensity(6500)
-          lc:SetAttenuationRadius(260)
-          lc:SetLightColor({ R = fc[1], G = fc[2], B = fc[3], A = 1.0 }, true)
-        else
-          lc:SetIntensity(4200)
-          lc:SetAttenuationRadius(460)
-          lc:SetLightColor({ R = 0.90, G = 0.95, B = 1.0, A = 1.0 }, true)
-        end
-      end
-    end)
   end
 end
 
@@ -540,14 +512,16 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
           rec.activeMontage = ""
         end
 
-        -- Smooth velocity + hysteresis prevents choppy animation restarts and matches walk / jog / sprint / crouch / jump / fall / fly!
+        -- Smooth velocity + vertical velocity filtering prevents stair/slope glitches and matches walk / jog / sprint / crouch / air / fly!
         local rawSp = pdata.speed or 0
-        rec.smoothSpeed = (rec.smoothSpeed or rawSp) * 0.55 + rawSp * 0.45
+        rec.smoothSpeed = (rec.smoothSpeed or rawSp) * 0.45 + rawSp * 0.55
         local sp = rec.smoothSpeed
-        local vz = pdata.vz or 0
+        local rawVz = pdata.vz or 0
+        rec.smoothVz = (rec.smoothVz or rawVz) * 0.50 + rawVz * 0.50
+        local vz = rec.smoothVz
         if (rec.castTicks or 0) > 0 then
           rec.castTicks = rec.castTicks - 1
-          if rec.castTicks == 0 or (sp > 340 and rec.castTicks < 6) then
+          if rec.castTicks == 0 or (sp > 360 and rec.castTicks < 6) then
             rec.castTicks = 0
             rec.playing = nil
             rec.locoState = nil
@@ -559,32 +533,28 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
           local isCrouch = (tonumber(pdata.crouching) or 0) == 1
           if pdata.flying == 1 or pdata.mode == 5 then
             nextAnim = "fly"
-          elseif vz > 190 then
-            nextAnim = "jump"
-          elseif vz < -220 or pdata.mode == 3 then
+          elseif pdata.mode == 3 or math.abs(vz) > 260 then
             nextAnim = "fall"
           elseif isCrouch then
             nextAnim = (sp > 22) and "crouch_walk" or "crouch_idle"
-          elseif sp > 700 then
-            nextAnim = "dodge"
           elseif curAnim == "idle" then
-            if sp > 35 then
+            if sp > 32 then
               nextAnim = (sp > 470) and "run" or ((sp > 240) and "jog" or "walk")
             end
           elseif curAnim == "walk" then
-            if sp < 15 then nextAnim = "idle"
+            if sp < 14 then nextAnim = "idle"
             elseif sp > 470 then nextAnim = "run"
             elseif sp > 245 then nextAnim = "jog" end
           elseif curAnim == "jog" then
-            if sp < 15 then nextAnim = "idle"
+            if sp < 14 then nextAnim = "idle"
             elseif sp < 185 then nextAnim = "walk"
             elseif sp > 470 then nextAnim = "run" end
           elseif curAnim == "run" then
-            if sp < 15 then nextAnim = "idle"
+            if sp < 14 then nextAnim = "idle"
             elseif sp < 185 then nextAnim = "walk"
             elseif sp < 400 then nextAnim = "jog" end
           else
-            if sp < 20 then nextAnim = "idle"
+            if sp < 18 then nextAnim = "idle"
             elseif sp < 230 then nextAnim = "walk"
             elseif sp < 450 then nextAnim = "jog"
             else nextAnim = "run" end
@@ -592,22 +562,18 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
           rec.locoState = nextAnim
           if nextAnim == "fly" then
             playAnim(rec, "fly", 1.0)
-          elseif nextAnim == "jump" then
-            playAnim(rec, "jump", 1.0)
           elseif nextAnim == "fall" then
             playAnim(rec, "fall", 1.0)
-          elseif nextAnim == "dodge" then
-            playAnim(rec, "dodge", 1.15)
           elseif nextAnim == "crouch_idle" then
             playAnim(rec, "crouch_idle", 1.0)
           elseif nextAnim == "crouch_walk" then
-            playAnim(rec, "crouch_walk", math.max(0.7, math.min(1.4, sp / 140)))
+            playAnim(rec, "crouch_walk", math.max(0.75, math.min(1.35, sp / 145)))
           elseif nextAnim == "idle" then
             playAnim(rec, "idle", 1.0)
           elseif nextAnim == "walk" then
             playAnim(rec, "walk", math.max(0.75, math.min(1.35, sp / 165)))
           elseif nextAnim == "jog" then
-            playAnim(rec, "jog", math.max(0.80, math.min(1.30, sp / 340)))
+            playAnim(rec, "jog", math.max(0.80, math.min(1.25, sp / 340)))
           else
             playAnim(rec, "run", math.max(0.75, math.min(1.30, sp / 600)))
           end

@@ -24,7 +24,7 @@ local function hu(n) return H .. n .. "." .. n end
 M.OWN_CLIPS = {
   idle = hu("Hu_BM_RF_Idle_anm"),
   walk = hu("Hu_BM_LF_Walk_Loop_Fwd_anm"),
-  jog  = hu("Hu_BM_Jog_Loop_Fwd_anm"),
+  jog  = hu("Hu_BM_LF_Jog_Loop_Fwd_anm"),
   run  = hu("Hu_BM_Sprint_Loop_Fwd_anm"),
   fall = hu("Hu_BM_Fall_Loop_v2_anm"),
 }
@@ -42,8 +42,9 @@ M.CAST_CLIPS = {
     hu("Hu_Cmbt_Atk_Cast_Fwd_Hvy_04_anm"),
     hu("Hu_Cmbt_Atk_Cast_Fwd_Hvy_09_anm"),
   },
+  -- Upright wand-raise cast (replaces crouching Hu_Cmbt_Protego_Melee_Fwd_anm)
   protego = {
-    hu("Hu_Cmbt_Protego_Melee_Fwd_anm"),
+    hu("Hu_Cmbt_Atk_Cast_Fwd_Lht_04_anm"),
   },
 }
 
