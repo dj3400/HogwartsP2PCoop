@@ -158,6 +158,11 @@ function M.readPeersState()
           anim_montage = cols[27] or "",
           anim_pos = tonumber(cols[28]) or 0,
           anim_rate = tonumber(cols[29]) or 1,
+          injured = tonumber(cols[30]) or 0,
+          ragdoll = tonumber(cols[31]) or 0,
+          hit_seq = tonumber(cols[32]) or 0,
+          world_hour = tonumber(cols[33]) or -1,
+          max_hp = tonumber(cols[34]) or 100,
         }
       end
     end
@@ -245,6 +250,36 @@ function M.readPeersRevive()
   for line in text:gmatch("[^\r\n]+") do
     local pid, seq = line:match("^(%d+)%s+(%d+)")
     if pid and seq then out[tonumber(pid)] = tonumber(seq) end
+  end
+  return out
+end
+
+function M.readPeersEnemies()
+  local text = M.readFile("peers.enemies")
+  if not text then return nil end
+  local out = {}
+  for line in text:gmatch("[^\r\n]+") do
+    local cols = {}
+    local idx = 1
+    for part in (line .. "|"):gmatch("([^|]*)|") do
+      cols[idx] = part
+      idx = idx + 1
+    end
+    local pid = tonumber(cols[1])
+    local eid = cols[2]
+    if pid and eid and eid ~= "" then
+      out[#out + 1] = {
+        pid = pid,
+        eid = eid,
+        x = tonumber(cols[3]) or 0,
+        y = tonumber(cols[4]) or 0,
+        z = tonumber(cols[5]) or 0,
+        yaw = tonumber(cols[6]) or 0,
+        hp = tonumber(cols[7]) or 0,
+        alive = tonumber(cols[8]) or 1,
+        ragdoll = tonumber(cols[9]) or 0,
+      }
+    end
   end
   return out
 end

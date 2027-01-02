@@ -274,10 +274,21 @@ LoopAsync(33, function()
       antigrav.tick(0.0333, world, pawn)
 
       if tickCount % 5 == 0 then
+        local nowClk = os.clock()
+        local role = lastMeta and lastMeta.role or "offline"
         local dmgMap = ipc.readPeersDmg()
         if dmgMap then sync.processIncomingDamage(pawn, dmgMap) end
         local revMap = ipc.readPeersRevive()
         if revMap then sync.processIncomingRevive(pawn, revMap) end
+        -- Sync nearby enemies (Host exports -> Guests reconcile HP/ragdoll/pos) + enemy aggro toward Ghost/Peers!
+        if role == "host" then
+          sync.exportNearbyEnemies(pawn, nowClk)
+        elseif role == "join" then
+          local enList = ipc.readPeersEnemies()
+          if enList then sync.applyIncomingEnemies(pawn, enList) end
+          sync.syncWorldAndQuestFromPeers(peerList, role, nowClk)
+        end
+        sync.syncEnemyAggro(pawn, remote.getPeerActors(), nowClk)
         local oseq, oact = ipc.readOverlayCommand()
         if oseq and oseq ~= lastOverlayCmdSeq then
           lastOverlayCmdSeq = oseq

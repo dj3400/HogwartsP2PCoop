@@ -651,15 +651,282 @@ function M.ensureWandHooks(pawn)
   end
 end
 
+local lastLocalHp = nil
+local seenMaxHp = 100.0
+local localHitSeq = 0
+local missionMgrCache = nil
+local schedulerCache = nil
+local lastQuestScan = 0
+local cachedQuest = ""
+local cachedWorldHour = -1.0
+local lastSyncedHostQuest = ""
+local lastWorldClockSync = 0
+local lastEnemyExport = 0
+local lastAggroSync = 0
+
+local function readQuestAndWorldHour(now)
+  if now - lastQuestScan < 2.0 then
+    return cachedQuest, cachedWorldHour
+  end
+  lastQuestScan = now
+
+  -- 1. Read tracked quest from MissionManager (safe pcall, never mutates saves)
+  pcall(function()
+    if not valid(missionMgrCache) then
+      missionMgrCache = FindFirstOf("MissionManager") or StaticFindObject("/Script/Phoenix.Default__MissionManager")
+    end
+    if valid(missionMgrCache) then
+      local q = nil
+      if missionMgrCache.GetTrackedMissionID then
+        q = missionMgrCache:GetTrackedMissionID()
+      elseif missionMgrCache.GetActiveMissionName then
+        q = missionMgrCache:GetActiveMissionName()
+      elseif missionMgrCache.TrackedMissionID then
+        q = missionMgrCache.TrackedMissionID
+      end
+      if q ~= nil then
+        local qs = (type(q) == "userdata" and q.ToString) and q:ToString() or tostring(q)
+        if qs and qs ~= "" and qs ~= "None" and qs ~= "nil" then
+          cachedQuest = qs:gsub("[\r\n|]", "_"):sub(1, 64)
+        end
+      end
+    end
+  end)
+
+  -- 2. Read world time-of-day hour (0..24) from Scheduler
+  pcall(function()
+    if not valid(schedulerCache) then
+      schedulerCache = FindFirstOf("Scheduler") or StaticFindObject("/Script/DayNight.Default__Scheduler")
+    end
+    if valid(schedulerCache) then
+      local h = nil
+      if schedulerCache.GetHourOfTheDay then
+        h = tonumber(schedulerCache:GetHourOfTheDay())
+      elseif schedulerCache.GetTimeOfDay then
+        h = tonumber(schedulerCache:GetTimeOfDay())
+      end
+      if h and h >= 0.0 and h <= 24.0 then
+        cachedWorldHour = h
+      end
+    end
+  end)
+
+  return cachedQuest, cachedWorldHour
+end
+
+-- Sync Guest's tracked quest & world time-of-day to Host's world state
+function M.syncWorldAndQuestFromPeers(peerList, myRole, now)
+  if not peerList or myRole == "host" then return end
+  local hostPeer = nil
+  for _, p in ipairs(peerList) do
+    if p.pid == 0 and p.in_world == 1 then hostPeer = p; break end
+  end
+  if not hostPeer then return end
+
+  -- 1. Quest tracking sync
+  local hq = hostPeer.quest or ""
+  if hq ~= "" and hq ~= lastSyncedHostQuest then
+    lastSyncedHostQuest = hq
+    local tracked = false
+    pcall(function()
+      if not valid(missionMgrCache) then
+        missionMgrCache = FindFirstOf("MissionManager") or StaticFindObject("/Script/Phoenix.Default__MissionManager")
+      end
+      if valid(missionMgrCache) then
+        if missionMgrCache.TrackMission then
+          missionMgrCache:TrackMission(FName(hq))
+          tracked = true
+        elseif missionMgrCache.SetTrackedMission then
+          missionMgrCache:SetTrackedMission(FName(hq))
+          tracked = true
+        end
+      end
+    end)
+    ipc.log("Quest sync from Host: '" .. hq .. "' (tracked=" .. tostring(tracked) .. ")")
+  end
+
+  -- 2. World time-of-day sync (throttled to every 15s, only if > 0.75h drift)
+  local hh = tonumber(hostPeer.world_hour) or -1.0
+  if hh >= 0.0 and hh <= 24.0 and (now - lastWorldClockSync) >= 15.0 then
+    if cachedWorldHour < 0.0 or math.abs(hh - cachedWorldHour) > 0.75 then
+      lastWorldClockSync = now
+      pcall(function()
+        if not valid(schedulerCache) then
+          schedulerCache = FindFirstOf("Scheduler") or StaticFindObject("/Script/DayNight.Default__Scheduler")
+        end
+        if valid(schedulerCache) then
+          if schedulerCache.AdvanceTimeToHour then
+            schedulerCache:AdvanceTimeToHour(hh)
+          elseif schedulerCache.SetTimeOfDay then
+            schedulerCache:SetTimeOfDay(hh)
+          end
+        end
+      end)
+    end
+  end
+end
+
+-- Host exports up to 8 nearest hostile enemies (~5 Hz) for synchronized co-op world combat
+function M.exportNearbyEnemies(pawn, now)
+  if not valid(pawn) or (now - lastEnemyExport) < 0.22 then return end
+  lastEnemyExport = now
+  local myLoc, myAddr = nil, nil
+  pcall(function() myLoc = pawn:K2_GetActorLocation(); myAddr = pawn:GetAddress() end)
+  if not myLoc then return end
+
+  local scored = {}
+  pcall(function()
+    for _, ch in ipairs(FindAllOf("Enemy_Character") or {}) do
+      if valid(ch) then
+        local addr = nil
+        pcall(function() addr = ch:GetAddress() end)
+        if addr and addr ~= myAddr and isTrueHostile(ch) then
+          local l = nil
+          pcall(function() l = ch:K2_GetActorLocation() end)
+          if l then
+            local d = math.sqrt((l.X - myLoc.X) ^ 2 + (l.Y - myLoc.Y) ^ 2 + (l.Z - myLoc.Z) ^ 2)
+            if d <= 2800.0 then
+              local hp = readEnemyHealth(ch) or 0.0
+              local alive = isEnemyAlive(ch) and 1 or 0
+              local rag = 0
+              pcall(function()
+                if valid(ch.Mesh) and ch.Mesh.IsSimulatingPhysics and ch.Mesh:IsSimulatingPhysics() then rag = 1 end
+              end)
+              local yaw = 0.0
+              pcall(function() yaw = ch:K2_GetActorRotation().Yaw or 0.0 end)
+              local eid = ""
+              pcall(function() eid = ch:GetClass():GetFName():ToString() end)
+              scored[#scored + 1] = { d = d, eid = eid, x = l.X, y = l.Y, z = l.Z, yaw = yaw, hp = hp, alive = alive, rag = rag }
+            end
+          end
+        end
+      end
+    end
+  end)
+
+  if #scored == 0 then return end
+  table.sort(scored, function(a, b) return a.d < b.d end)
+  local lines = {}
+  for i = 1, math.min(8, #scored) do
+    local e = scored[i]
+    lines[#lines + 1] = string.format(
+      "%s|%.1f|%.1f|%.1f|%.1f|%.1f|%d|%d",
+      e.eid:gsub("|", "_"), e.x, e.y, e.z, e.yaw, e.hp, e.alive, e.rag
+    )
+  end
+  ipc.writeAtomic("local.enemies", table.concat(lines, "\n") .. "\n")
+end
+
+-- Guest applies synced Host enemy HP, ragdoll/death, and gentle position reconciliation
+function M.applyIncomingEnemies(pawn, enemyList)
+  if not (enemyList and #enemyList > 0 and valid(pawn)) then return end
+  local myAddr = nil
+  pcall(function() myAddr = pawn:GetAddress() end)
+  local localEnemies = collectHostileEnemies(myAddr)
+  if #localEnemies == 0 then return end
+
+  for _, en in ipairs(enemyList) do
+    local best, bestDist = nil, 650.0
+    for _, ch in ipairs(localEnemies) do
+      local l = nil
+      pcall(function() l = ch:K2_GetActorLocation() end)
+      if l then
+        local d = math.sqrt((l.X - en.x) ^ 2 + (l.Y - en.y) ^ 2 + (l.Z - en.z) ^ 2)
+        if d < bestDist then bestDist = d; best = ch end
+      end
+    end
+    if valid(best) then
+      local osi = getObjectStateInfo(best)
+      local localHp = readEnemyHealth(best)
+      -- Sync lower HP or death from Host
+      if valid(osi) and osi.SetHealth and localHp ~= nil then
+        local targetHp = (en.alive == 0) and 0.0 or en.hp
+        if targetHp < localHp - 1.0 then
+          pcall(function() osi:SetHealth(targetHp, true) end)
+        end
+      end
+      -- Sync enemy ragdoll if dead/ragdolled on Host
+      if (en.ragdoll == 1 or en.alive == 0) and valid(best.Mesh) then
+        pcall(function()
+          if best.Mesh.SetSimulatePhysics and not best.Mesh:IsSimulatingPhysics() then
+            best.Mesh:SetSimulatePhysics(true)
+          end
+        end)
+      elseif bestDist > 260.0 and bestDist < 650.0 then
+        -- Gentle position reconciliation if drifted far from Host
+        pcall(function()
+          local cur = best:K2_GetActorLocation()
+          if cur then
+            best:K2_SetActorLocation({
+              X = cur.X + (en.x - cur.X) * 0.25,
+              Y = cur.Y + (en.y - cur.Y) * 0.25,
+              Z = cur.Z + (en.z - cur.Z) * 0.25,
+            }, false, {}, false)
+          end
+        end)
+      end
+    end
+  end
+end
+
+-- Direct nearby hostile enemies to aggro & focus on whichever player (local, Ghost, or remote peer) is closest!
+function M.syncEnemyAggro(pawn, peerActors, now)
+  if not (valid(pawn) and peerActors and #peerActors > 0) then return end
+  if (now - lastAggroSync) < 1.2 then return end
+  lastAggroSync = now
+
+  local myLoc, myAddr = nil, nil
+  pcall(function() myLoc = pawn:K2_GetActorLocation(); myAddr = pawn:GetAddress() end)
+  if not myLoc then return end
+
+  for _, ch in ipairs(collectHostileEnemies(myAddr)) do
+    local eloc = nil
+    pcall(function() eloc = ch:K2_GetActorLocation() end)
+    if eloc then
+      local dMe = math.sqrt((eloc.X - myLoc.X) ^ 2 + (eloc.Y - myLoc.Y) ^ 2 + (eloc.Z - myLoc.Z) ^ 2)
+      if dMe <= 2400.0 then
+        local closestPeer, closestDist = nil, dMe
+        for _, pa in ipairs(peerActors) do
+          if valid(pa) then
+            local pl = nil
+            pcall(function() pl = pa:K2_GetActorLocation() end)
+            if pl then
+              local dp = math.sqrt((eloc.X - pl.X) ^ 2 + (eloc.Y - pl.Y) ^ 2 + (eloc.Z - pl.Z) ^ 2)
+              if dp < closestDist then
+                closestDist = dp
+                closestPeer = pa
+              end
+            end
+          end
+        end
+
+        if valid(closestPeer) then
+          pcall(function()
+            local ctrl = (ch.GetController and ch:GetController()) or ch.Controller
+            if valid(ctrl) then
+              if ctrl.K2_SetFocus then ctrl:K2_SetFocus(closestPeer)
+              elseif ctrl.SetFocus then ctrl:SetFocus(closestPeer) end
+            end
+          end)
+          pcall(function()
+            if ch.SetCombatTarget then ch:SetCombatTarget(closestPeer) end
+          end)
+        end
+      end
+    end
+  end
+end
+
 function M.readLocalState(pawn, now, pc)
   local s = {
     x = 0, y = 0, z = 0,
     pitch = 0, yaw = 0, roll = 0,
     speed = 0, vx = 0, vy = 0, vz = 0,
     mode = 1, flying = 0, crouching = 0, lumos = 0,
-    hp = 100, alive = 1,
+    hp = 100, max_hp = 100, alive = 1,
+    injured = 0, ragdoll = 0, hit_seq = localHitSeq,
     in_world = 0,
-    level = "", quest = "",
+    level = "", quest = "", world_hour = -1.0,
     anim_montage = "", anim_pos = 0.0, anim_rate = 1.0,
     enemy_ok = 0, enemy_x = 0, enemy_y = 0, enemy_z = 0,
     cam_ok = 0, cam_x = 0, cam_y = 0, cam_z = 0, cam_pitch = 0, cam_yaw = 0, cam_roll = 0, cam_fov = 90.0,
@@ -730,11 +997,41 @@ function M.readLocalState(pawn, now, pc)
   s.lumos = checkLumosActive(lastWandObj)
 
   local myHp = readEnemyHealth(pawn)
-  if myHp ~= nil then s.hp = myHp end
+  if myHp ~= nil then
+    s.hp = myHp
+    if myHp > seenMaxHp then seenMaxHp = myHp end
+    pcall(function()
+      local osi = getObjectStateInfo(pawn)
+      if valid(osi) and osi.GetMaxHealth then
+        local mx = tonumber(osi:GetMaxHealth())
+        if mx and mx > 0 then seenMaxHp = mx end
+      end
+    end)
+    if lastLocalHp ~= nil and (lastLocalHp - myHp) >= 2.0 then
+      localHitSeq = (localHitSeq % 60000) + 1
+    end
+    lastLocalHp = myHp
+  end
+  s.max_hp = seenMaxHp
+  s.hit_seq = localHitSeq
 
   pcall(function()
     if pawn.IsDead then s.alive = pawn:IsDead() and 0 or 1 end
   end)
+  if s.hp <= 0 then s.alive = 0 end
+  if s.max_hp > 0 and (s.hp / s.max_hp) < 0.35 then s.injured = 1 end
+
+  pcall(function()
+    local m = pawn.Mesh
+    if valid(m) and m.IsSimulatingPhysics and m:IsSimulatingPhysics() then
+      s.ragdoll = 1
+    end
+  end)
+  if s.alive == 0 then s.ragdoll = 1 end
+
+  local qId, wHour = readQuestAndWorldHour(now or os.clock())
+  s.quest = qId
+  s.world_hour = wHour
 
   pcall(function()
     local w = pawn:GetWorld()
@@ -778,13 +1075,15 @@ function M.writeLocalState(s)
     "local.state",
     string.format(
       "x=%.1f\ny=%.1f\nz=%.1f\npitch=%.1f\nyaw=%.1f\nroll=%.1f\n"
-        .. "speed=%.1f\nvx=%.1f\nvy=%.1f\nvz=%.1f\nmode=%d\nflying=%d\ncrouching=%d\nlumos=%d\nhp=%.1f\nalive=%d\n"
-        .. "in_world=%d\nlevel=%s\nquest=%s\nanim_montage=%s\nanim_pos=%.2f\nanim_rate=%.2f\n"
+        .. "speed=%.1f\nvx=%.1f\nvy=%.1f\nvz=%.1f\nmode=%d\nflying=%d\ncrouching=%d\nlumos=%d\n"
+        .. "hp=%.1f\nmax_hp=%.1f\nalive=%d\ninjured=%d\nragdoll=%d\nhit_seq=%d\n"
+        .. "in_world=%d\nlevel=%s\nquest=%s\nworld_hour=%.2f\nanim_montage=%s\nanim_pos=%.2f\nanim_rate=%.2f\n"
         .. "enemy_ok=%d\nenemy_x=%.1f\nenemy_y=%.1f\nenemy_z=%.1f\n"
         .. "cam_ok=%d\ncam_x=%.1f\ncam_y=%.1f\ncam_z=%.1f\ncam_pitch=%.2f\ncam_yaw=%.2f\ncam_roll=%.2f\ncam_fov=%.1f\n",
       s.x, s.y, s.z, s.pitch, s.yaw, s.roll,
-      s.speed, s.vx or 0, s.vy or 0, s.vz, s.mode, s.flying, s.crouching or 0, s.lumos, s.hp, s.alive,
-      s.in_world, s.level, s.quest, s.anim_montage or "", s.anim_pos or 0, s.anim_rate or 1,
+      s.speed, s.vx or 0, s.vy or 0, s.vz, s.mode, s.flying, s.crouching or 0, s.lumos,
+      s.hp, s.max_hp or 100, s.alive, s.injured or 0, s.ragdoll or 0, s.hit_seq or 0,
+      s.in_world, s.level, s.quest, s.world_hour or -1.0, s.anim_montage or "", s.anim_pos or 0, s.anim_rate or 1,
       s.enemy_ok, s.enemy_x, s.enemy_y, s.enemy_z,
       s.cam_ok or 0, s.cam_x or 0, s.cam_y or 0, s.cam_z or 0,
       s.cam_pitch or 0, s.cam_yaw or 0, s.cam_roll or 0, s.cam_fov or 90.0

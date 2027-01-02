@@ -50,18 +50,22 @@ local fallbackClips = nil
 local function findFallbackClips(headSkel)
   if fallbackClips then return fallbackClips end
   fallbackClips = {}
-  local best = { idle = -1, walk = -1, jog = -1, run = -1, crouch_idle = -1, crouch_walk = -1, fly = -1 }
+  local best = { idle = -1, walk = -1, jog = -1, run = -1, crouch_idle = -1, crouch_walk = -1, fly = -1, hit = -1, injured_idle = -1 }
   for _, a in ipairs(FindAllOf("AnimSequence") or {}) do
     pcall(function()
       if headSkel and skeletonOf(a) ~= headSkel then return end
       local l = a:GetFName():ToString():lower()
-      if not (l:find("stu", 1, true) or l:find("biped", 1, true) or l:find("loco", 1, true) or l:find("hu_bm_", 1, true) or l:find("broom", 1, true)) then return end
+      if not (l:find("stu", 1, true) or l:find("biped", 1, true) or l:find("loco", 1, true) or l:find("hu_bm_", 1, true) or l:find("hu_cmbt_", 1, true) or l:find("broom", 1, true)) then return end
       for _, bad in ipairs({ "cine", "intro", "study", "conv", "_to_", "turn", "start", "stop", "book", "carry", "yawn", "lean", "add", "sit", "sleep" }) do
         if l:find(bad, 1, true) then return end
       end
       local kind = nil
       if l:find("broom", 1, true) and (l:find("fly", 1, true) or l:find("idle", 1, true) or l:find("hover", 1, true)) then
         kind = "fly"
+      elseif l:find("hit", 1, true) and (l:find("react", 1, true) or l:find("stagger", 1, true) or l:find("flinch", 1, true) or l:find("cmbt", 1, true)) then
+        kind = "hit"
+      elseif (l:find("injur", 1, true) or l:find("wound", 1, true) or l:find("exhaust", 1, true)) and l:find("idle", 1, true) then
+        kind = "injured_idle"
       elseif (l:find("crouch", 1, true) or l:find("stealth", 1, true)) and l:find("idle", 1, true) then
         kind = "crouch_idle"
       elseif (l:find("crouch", 1, true) or l:find("stealth", 1, true)) and (l:find("walk", 1, true) or l:find("fwd", 1, true)) then
@@ -445,6 +449,49 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         rec.hp = pdata.hp or 100
         rec.maxHp = math.max(rec.maxHp or 100, rec.hp)
 
+        -- Sync Ragdoll / Defeated state (safe physics ragdoll + clean upright recovery on revive!)
+        local wantRagdoll = ((tonumber(pdata.ragdoll) or 0) == 1) or ((tonumber(pdata.alive) or 1) == 0)
+        if wantRagdoll and not rec.ragdolled then
+          rec.ragdolled = true
+          pcall(function()
+            local m = rec.head.SkeletalMeshComponent
+            if valid(m) then
+              if m.SetCollisionEnabled then m:SetCollisionEnabled(2) end -- PhysicsOnly
+              if m.SetSimulatePhysics then m:SetSimulatePhysics(true) end
+            end
+          end)
+        elseif not wantRagdoll and rec.ragdolled then
+          rec.ragdolled = false
+          pcall(function()
+            local m = rec.head.SkeletalMeshComponent
+            if valid(m) then
+              if m.SetSimulatePhysics then m:SetSimulatePhysics(false) end
+              if m.SetCollisionEnabled then m:SetCollisionEnabled(0) end
+              m:SetAnimationMode(1)
+            end
+          end)
+          rec.playing, rec.locoState = nil, nil
+        end
+
+        -- Sync Hit Reaction whenever peer takes damage (hit_seq increments)
+        local rHit = tonumber(pdata.hit_seq) or 0
+        if rHit > 0 and rHit ~= (rec.lastHitSeq or 0) then
+          local hadPrev = (rec.lastHitSeq ~= nil)
+          rec.lastHitSeq = rHit
+          if hadPrev and not rec.ragdolled then
+            local hitClip = clipFor(rec, "hit")
+            if valid(hitClip) then
+              pcall(function()
+                local m = rec.head.SkeletalMeshComponent
+                m:SetAnimationMode(1)
+                m:PlayAnimation(hitClip, false)
+                m:SetPlayRate(1.0)
+              end)
+              rec.playing, rec.playingAt, rec.castTicks = "hit", nil, 14
+            end
+          end
+        end
+
         -- Velocity-predicted smooth interpolation for silky movement over both Solo Ghost & Tailscale P2P
         local predX = pdata.x + (tonumber(pdata.vx) or 0) * 0.016
         local predY = pdata.y + (tonumber(pdata.vy) or 0) * 0.016
@@ -457,7 +504,9 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         local alphaZ  = isBigJump and 1.0 or 0.45
         rec.pos = { X = cur.X + dx * alphaXY, Y = cur.Y + dy * alphaXY, Z = cur.Z + dz * alphaZ }
         rec.yaw = isBigJump and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.48)
-        setActorTransform(rec.head, rec.pos, { Pitch = pdata.pitch or 0, Yaw = rec.yaw, Roll = pdata.roll or 0 }, isBigJump)
+        if not rec.ragdolled then
+          setActorTransform(rec.head, rec.pos, { Pitch = pdata.pitch or 0, Yaw = rec.yaw, Roll = pdata.roll or 0 }, isBigJump)
+        end
         -- Keep skeletal animation ticking at full frame rate (never throttled!)
         pcall(function() rec.head.SkeletalMeshComponent.VisibilityBasedAnimTickOption = 0 end)
 
@@ -527,34 +576,38 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
             rec.locoState = nil
           end
         end
-        if (rec.castTicks or 0) == 0 then
+        if (rec.castTicks or 0) == 0 and not rec.ragdolled then
           local curAnim = rec.locoState or "idle"
           local nextAnim = curAnim
           local isCrouch = (tonumber(pdata.crouching) or 0) == 1
+          local isInjured = (tonumber(pdata.injured) or 0) == 1
+          local injMult = isInjured and 0.74 or 1.0
           if pdata.flying == 1 or pdata.mode == 5 then
             nextAnim = "fly"
           elseif pdata.mode == 3 or math.abs(vz) > 260 then
             nextAnim = "fall"
           elseif isCrouch then
             nextAnim = (sp > 22) and "crouch_walk" or "crouch_idle"
-          elseif curAnim == "idle" then
+          elseif curAnim == "idle" or curAnim == "injured_idle" then
             if sp > 32 then
               nextAnim = (sp > 470) and "run" or ((sp > 240) and "jog" or "walk")
+            else
+              nextAnim = isInjured and "injured_idle" or "idle"
             end
           elseif curAnim == "walk" then
-            if sp < 14 then nextAnim = "idle"
+            if sp < 14 then nextAnim = isInjured and "injured_idle" or "idle"
             elseif sp > 470 then nextAnim = "run"
             elseif sp > 245 then nextAnim = "jog" end
           elseif curAnim == "jog" then
-            if sp < 14 then nextAnim = "idle"
+            if sp < 14 then nextAnim = isInjured and "injured_idle" or "idle"
             elseif sp < 185 then nextAnim = "walk"
             elseif sp > 470 then nextAnim = "run" end
           elseif curAnim == "run" then
-            if sp < 14 then nextAnim = "idle"
+            if sp < 14 then nextAnim = isInjured and "injured_idle" or "idle"
             elseif sp < 185 then nextAnim = "walk"
             elseif sp < 400 then nextAnim = "jog" end
           else
-            if sp < 18 then nextAnim = "idle"
+            if sp < 18 then nextAnim = isInjured and "injured_idle" or "idle"
             elseif sp < 230 then nextAnim = "walk"
             elseif sp < 450 then nextAnim = "jog"
             else nextAnim = "run" end
@@ -567,15 +620,17 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
           elseif nextAnim == "crouch_idle" then
             playAnim(rec, "crouch_idle", 1.0)
           elseif nextAnim == "crouch_walk" then
-            playAnim(rec, "crouch_walk", math.max(0.75, math.min(1.35, sp / 145)))
+            playAnim(rec, "crouch_walk", math.max(0.70, math.min(1.35, (sp / 145) * injMult)))
+          elseif nextAnim == "injured_idle" then
+            playAnim(rec, "injured_idle", 0.9)
           elseif nextAnim == "idle" then
             playAnim(rec, "idle", 1.0)
           elseif nextAnim == "walk" then
-            playAnim(rec, "walk", math.max(0.75, math.min(1.35, sp / 165)))
+            playAnim(rec, "walk", math.max(0.65, math.min(1.35, (sp / 165) * injMult)))
           elseif nextAnim == "jog" then
-            playAnim(rec, "jog", math.max(0.80, math.min(1.25, sp / 340)))
+            playAnim(rec, "jog", math.max(0.70, math.min(1.25, (sp / 340) * injMult)))
           else
-            playAnim(rec, "run", math.max(0.75, math.min(1.30, sp / 600)))
+            playAnim(rec, "run", math.max(0.70, math.min(1.30, (sp / 600) * injMult)))
           end
         end
       end
@@ -601,6 +656,16 @@ function M.clearAll()
     clearPeer(rec)
     peers[pid] = nil
   end
+end
+
+function M.getPeerActors()
+  local out = {}
+  for _, rec in pairs(peers) do
+    if rec and valid(rec.head) and not rec.ragdolled then
+      out[#out + 1] = rec.head
+    end
+  end
+  return out
 end
 
 function M.getFirstPeerPos()

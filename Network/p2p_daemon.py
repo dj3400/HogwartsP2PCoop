@@ -158,7 +158,12 @@ class PeerRecord:
             "crouching": 0,
             "lumos": 0,
             "hp": 100.0,
+            "max_hp": 100.0,
             "alive": 1,
+            "injured": 0,
+            "ragdoll": 0,
+            "hit_seq": 0,
+            "world_hour": -1.0,
             "level": "",
             "quest": "",
             "in_world": 0,
@@ -192,6 +197,7 @@ class PeerRecord:
         self.last_dmg: Optional[Dict[str, Any]] = None
         self.last_antigrav_seq: int = 0
         self.last_antigrav: Optional[Dict[str, Any]] = None
+        self.last_enemies: List[Dict[str, Any]] = []
         self.last_revive_seq: int = 0
         self.is_ghost: bool = False
 
@@ -542,8 +548,13 @@ class GhostPeer:
                             "flying": host_flying,
                             "crouching": host_crouch,
                             "lumos": self.lumos,
-                            "hp": 100.0,
-                            "alive": 1,
+                            "hp": float(self.host_state.get("hp", 100.0)),
+                            "max_hp": float(self.host_state.get("max_hp", 100.0)),
+                            "alive": int(self.host_state.get("alive", 1)),
+                            "injured": int(self.host_state.get("injured", 0)),
+                            "ragdoll": int(self.host_state.get("ragdoll", 0)),
+                            "hit_seq": int(self.host_state.get("hit_seq", 0)),
+                            "world_hour": float(self.host_state.get("world_hour", -1.0)),
                             "level": self.host_state.get("level", ""),
                             "quest": self.host_state.get("quest", ""),
                             "in_world": int(self.host_state.get("in_world", 0)),
@@ -641,7 +652,12 @@ class P2PDaemon:
             "crouching": 0,
             "lumos": 0,
             "hp": 100.0,
+            "max_hp": 100.0,
             "alive": 1,
+            "injured": 0,
+            "ragdoll": 0,
+            "hit_seq": 0,
+            "world_hour": -1.0,
             "level": "",
             "quest": "",
             "play_as": "",
@@ -659,6 +675,8 @@ class P2PDaemon:
         self.local_cast_seq: int = 0
         self.local_dmg_seq: int = 0
         self.local_antigrav_seq: int = 0
+        self.local_enemies_raw: str = ""
+        self.last_enemies_push: float = 0.0
         self.local_revive_seq: int = 0
         self.local_cmd_seq: int = 0
         self.last_look_broadcast: float = 0.0
@@ -708,10 +726,10 @@ class P2PDaemon:
         atomic_write(look_path, f"peer_ver={ver}\n" + text)
 
     def _update_peer_state(self, peer: PeerRecord, msg: Dict[str, Any]) -> None:
-        for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vx", "vy", "vz", "hp", "enemy_x", "enemy_y", "enemy_z", "anim_pos", "anim_rate"):
+        for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vx", "vy", "vz", "hp", "max_hp", "world_hour", "enemy_x", "enemy_y", "enemy_z", "anim_pos", "anim_rate"):
             if k in msg:
                 peer.state[k] = float(msg[k])
-        for k in ("mode", "flying", "crouching", "lumos", "alive", "in_world", "enemy_ok"):
+        for k in ("mode", "flying", "crouching", "lumos", "alive", "injured", "ragdoll", "hit_seq", "in_world", "enemy_ok"):
             if k in msg:
                 peer.state[k] = int(msg[k])
         for k in ("level", "quest", "ghost_mode", "play_as", "anim_montage"):
@@ -828,6 +846,14 @@ class P2PDaemon:
                 relay["pid"] = pid
                 self._broadcast(relay, exclude_pid=pid)
 
+            elif mtype == "enemies":
+                raw_list = msg.get("list")
+                if isinstance(raw_list, list):
+                    peer.last_enemies = raw_list[:8]
+                    relay = dict(msg)
+                    relay["pid"] = pid
+                    self._broadcast(relay, exclude_pid=pid)
+
             elif mtype == "revive":
                 peer.last_revive_seq = int(msg.get("seq", 0))
                 relay = dict(msg)
@@ -924,6 +950,10 @@ class P2PDaemon:
                         "active": bool(msg.get("active", False)),
                         "duration": float(msg.get("duration", 5.0)),
                     }
+            elif mtype == "enemies":
+                pid = int(msg.get("pid", -1))
+                if pid in self.peers and isinstance(msg.get("list"), list):
+                    self.peers[pid].last_enemies = msg["list"][:8]
             elif mtype == "revive":
                 pid = int(msg.get("pid", -1))
                 if pid in self.peers:
@@ -953,13 +983,13 @@ class P2PDaemon:
     def _read_game_ipc(self, now: float) -> None:
         kv = read_kv_file(self.ipc_dir / "local.state")
         if kv:
-            for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vx", "vy", "vz", "hp", "enemy_x", "enemy_y", "enemy_z", "anim_pos", "anim_rate"):
+            for k in ("x", "y", "z", "pitch", "yaw", "roll", "speed", "vx", "vy", "vz", "hp", "max_hp", "world_hour", "enemy_x", "enemy_y", "enemy_z", "anim_pos", "anim_rate"):
                 if k in kv:
                     try:
                         self.local_state[k] = float(kv[k])
                     except ValueError:
                         pass
-            for k in ("mode", "flying", "crouching", "lumos", "alive", "in_world", "enemy_ok"):
+            for k in ("mode", "flying", "crouching", "lumos", "alive", "injured", "ragdoll", "hit_seq", "in_world", "enemy_ok"):
                 if k in kv:
                     try:
                         self.local_state[k] = int(float(kv[k]))
@@ -1065,6 +1095,38 @@ class P2PDaemon:
                         }
                     )
 
+        # Host broadcasts synced enemy world snapshots (~5 Hz max)
+        en_path = self.ipc_dir / "local.enemies"
+        if en_path.exists() and (now - self.last_enemies_push >= 0.20):
+            try:
+                en_text = en_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                en_text = ""
+            if en_text and (en_text != self.local_enemies_raw or (now - self.last_enemies_push >= 1.0)):
+                self.local_enemies_raw = en_text
+                self.last_enemies_push = now
+                en_list: List[Dict[str, Any]] = []
+                for line in en_text.splitlines()[:8]:
+                    parts = line.split("|")
+                    if len(parts) >= 8:
+                        try:
+                            en_list.append(
+                                {
+                                    "eid": parts[0][:48],
+                                    "x": round(float(parts[1]), 1),
+                                    "y": round(float(parts[2]), 1),
+                                    "z": round(float(parts[3]), 1),
+                                    "yaw": round(float(parts[4]), 1),
+                                    "hp": round(float(parts[5]), 1),
+                                    "alive": int(parts[6]),
+                                    "ragdoll": int(parts[7]),
+                                }
+                            )
+                        except ValueError:
+                            continue
+                if self.local_peer_id is not None and en_list:
+                    self._broadcast({"t": "enemies", "pid": self.local_peer_id, "list": en_list})
+
         cmd_kv = read_kv_file(self.ipc_dir / "cmd.txt")
         if cmd_kv and "seq" in cmd_kv:
             try:
@@ -1133,6 +1195,7 @@ class P2PDaemon:
         cast_lines: List[str] = []
         dmg_lines: List[str] = []
         antigrav_lines: List[str] = []
+        enemy_lines: List[str] = []
         revive_lines: List[str] = []
         for pid in sorted(self.peers.keys()):
             p = self.peers[pid]
@@ -1149,7 +1212,9 @@ class P2PDaemon:
                 f"{int(s['in_world'])}|{p.look_version}|{p.rtt_ms:.0f}|{1 if p.is_ghost else 0}|"
                 f"{safe_lvl}|{safe_q}|{s.get('ghost_mode', '')}|{safe_pa}|"
                 f"{float(s.get('vx', 0.0)):.1f}|{float(s.get('vy', 0.0)):.1f}|{int(s.get('crouching', 0))}|"
-                f"{safe_am}|{float(s.get('anim_pos', 0.0)):.2f}|{float(s.get('anim_rate', 1.0)):.2f}"
+                f"{safe_am}|{float(s.get('anim_pos', 0.0)):.2f}|{float(s.get('anim_rate', 1.0)):.2f}|"
+                f"{int(s.get('injured', 0))}|{int(s.get('ragdoll', 0))}|{int(s.get('hit_seq', 0))}|"
+                f"{float(s.get('world_hour', -1.0)):.2f}|{float(s.get('max_hp', 100.0)):.1f}"
             )
             if p.last_cast_seq > 0:
                 cast_lines.append(
@@ -1174,6 +1239,14 @@ class P2PDaemon:
                     f"{pid}|{ag['seq']}|{safe_aid}|{safe_acls}|"
                     f"{ag['x']:.1f}|{ag['y']:.1f}|{ag['z']:.1f}|{active_tok}|{ag['duration']:.2f}"
                 )
+            if p.last_enemies:
+                for en in p.last_enemies[:8]:
+                    safe_eid = str(en.get("eid", "")).replace("|", "_")
+                    enemy_lines.append(
+                        f"{pid}|{safe_eid}|{float(en.get('x', 0.0)):.1f}|{float(en.get('y', 0.0)):.1f}|"
+                        f"{float(en.get('z', 0.0)):.1f}|{float(en.get('yaw', 0.0)):.1f}|"
+                        f"{float(en.get('hp', 0.0)):.1f}|{int(en.get('alive', 1))}|{int(en.get('ragdoll', 0))}"
+                    )
             if p.last_revive_seq > 0:
                 revive_lines.append(f"{pid} {p.last_revive_seq}")
 
@@ -1184,6 +1257,8 @@ class P2PDaemon:
             atomic_write(self.ipc_dir / "peers.dmg", "\n".join(dmg_lines) + "\n")
         if antigrav_lines:
             atomic_write(self.ipc_dir / "peers.antigravity", "\n".join(antigrav_lines) + "\n")
+        if enemy_lines:
+            atomic_write(self.ipc_dir / "peers.enemies", "\n".join(enemy_lines) + "\n")
         if revive_lines:
             atomic_write(self.ipc_dir / "peers.revive", "\n".join(revive_lines) + "\n")
 
@@ -1293,7 +1368,7 @@ class P2PDaemon:
 
     def run(self) -> None:
         self.running = True
-        for stale in ("peers.casts", "peers.dmg", "peers.antigravity", "peers.revive", "local.cast", "local.dmg", "local.antigravity", "cmd.txt"):
+        for stale in ("peers.casts", "peers.dmg", "peers.antigravity", "peers.enemies", "peers.revive", "local.cast", "local.dmg", "local.antigravity", "local.enemies", "cmd.txt"):
             try:
                 (self.ipc_dir / stale).unlink(missing_ok=True)
             except OSError:

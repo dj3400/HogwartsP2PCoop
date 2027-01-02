@@ -600,12 +600,25 @@ function M.start(bridgeApi)
           end
         end
 
-        -- 3. Co-op damage, revive, and overlay commands (~6 Hz)
+        -- 3. Co-op damage, enemy world sync, quest/clock sync, enemy aggro & revive (~6 Hz)
         if tickCount % 5 == 0 then
+          local nowClk = os.clock()
+          local role = lastMeta and lastMeta.role or "offline"
           local dmgMap = ipc.readPeersDmg()
           if dmgMap then sync.processIncomingDamage(pawn, dmgMap) end
           local revMap = ipc.readPeersRevive()
           if revMap then sync.processIncomingRevive(pawn, revMap) end
+          if role == "host" then
+            sync.exportNearbyEnemies(pawn, nowClk)
+          elseif role == "join" then
+            local enList = ipc.readPeersEnemies()
+            if enList then sync.applyIncomingEnemies(pawn, enList) end
+            sync.syncWorldAndQuestFromPeers(peerList, role, nowClk)
+          end
+          local gPawn = api and api.getGuestPawn and api.getGuestPawn() or nil
+          if valid(gPawn) then
+            sync.syncEnemyAggro(pawn, { gPawn }, nowClk)
+          end
           local oseq, oact = ipc.readOverlayCommand()
           if oseq and oseq ~= lastOverlaySeq then
             lastOverlaySeq = oseq
