@@ -194,7 +194,16 @@ antigrav.initHooks()
     RegisterKeyBind(Key.F11, function()
       ExecuteInGameThread(function() ipc.sendCommand("revive_party") end)
     end)
-    ipc.log("Hotkeys bound: F5=Summon/TP, F6=Toggle Ghost, F7=Ghost Mode, F8=Host/Join Overlay, F9=Status, F10=Combat Assist, F11=Revive Party")
+    if Key.Q then
+      RegisterKeyBind(Key.Q, function()
+        ExecuteInGameThread(function()
+          if inWorldReported then
+            sync.emitProtego()
+          end
+        end)
+      end)
+    end
+    ipc.log("Hotkeys bound: Q=Protego Sync, F5=Summon/TP, F6=Toggle Ghost, F7=Ghost Mode, F8=Host/Join Overlay, F9=Status, F10=Combat Assist, F11=Revive Party")
   end)
 end
 
@@ -253,16 +262,16 @@ LoopAsync(33, function()
         ipc.log("Player entered playable world! Level=" .. tostring(world:GetFName():ToString()))
       end
 
-      -- 1. Export local player state & camera (30 Hz)
+      -- 1. Export local player state & camera (30 Hz, crash-free UE4SS cadence)
       local state = sync.readLocalState(pawn, os.clock(), pcCache)
       sync.writeLocalState(state)
 
-      -- 2. Read remote peers, casts, and co-op damage from P2P daemon (zero-flicker!)
+      -- 2. Read remote peers, casts, and sync smoothly
       local meta, peerList = ipc.readPeersState()
       if meta then lastMeta = meta end
       local castsMap = ipc.readPeersCasts()
       remote.syncTick(world, peerList, castsMap, lastLookText, os.time())
-      antigrav.tick(0.033, world, pawn)
+      antigrav.tick(0.0333, world, pawn)
 
       if tickCount % 5 == 0 then
         local dmgMap = ipc.readPeersDmg()

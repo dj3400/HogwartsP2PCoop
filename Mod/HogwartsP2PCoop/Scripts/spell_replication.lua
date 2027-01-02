@@ -10,7 +10,7 @@ local M = {}
 local function valid(o) return o ~= nil and o:IsValid() end
 
 local PL_PATH = "/Script/Engine.PointLight"
-local TICK_DT = 0.0333 -- ~30 Hz
+local TICK_DT = 0.0333 -- ~30 Hz (safe, crash-free UE4SS cadence)
 local MAX_PROJECTILES = 10
 local MAX_FLASHES = 6
 
@@ -111,8 +111,8 @@ end
 
 local function vectorToRot(dx, dy, dz)
   local horiz = math.sqrt(dx * dx + dy * dy)
-  local yaw = math.deg(math.atan2(dy, dx))
-  local pitch = math.deg(math.atan2(dz, math.max(horiz, 1e-4)))
+  local yaw = math.deg(math.atan(dy, dx))
+  local pitch = math.deg(math.atan(dz, math.max(horiz, 1e-4)))
   return { Pitch = pitch, Yaw = yaw, Roll = 0.0 }
 end
 
@@ -166,8 +166,18 @@ function M.handleReplicatedCast(world, casterRec, ev)
 
   local originLoc = { X = ox, Y = oy, Z = oz }
 
-  -- 1. Spawn original Hogwarts Legacy muzzle VFX attached to WandSocket (if resolved)
+  -- If incoming cast didn't include VFX paths (e.g. GhostPeer or remote peer), resolve locally from loaded Niagara/Cascade assets!
   local muzzlePath = ev.muzzle_fx or ""
+  local projPath = ev.proj_fx or ""
+  local impactPath = ev.impact_fx or ""
+  if muzzlePath == "" and projPath == "" and impactPath == "" then
+    local resolved = spellAssets.resolveFromSpellTool(spell ~= "" and spell or kind, nil)
+    muzzlePath = resolved.muzzle or ""
+    projPath = resolved.proj or ""
+    impactPath = resolved.impact or ""
+  end
+
+  -- 1. Spawn original Hogwarts Legacy muzzle VFX attached to WandSocket (if resolved)
   if muzzlePath ~= "" and valid(casterRec.head) then
     local attached = spellAssets.spawnAttached(muzzlePath, casterRec.head.SkeletalMeshComponent, casterRec.wandSocket or "WandSocket", true)
     if not valid(attached) then
@@ -178,24 +188,30 @@ function M.handleReplicatedCast(world, casterRec, ev)
   -- 2. Utility / Protego / Close-range AoE (Incendio)
   if kind == "utility" then
     casterRec.utilTicks = 16
-    if (ev.proj_fx or "") ~= "" then
-      spellAssets.spawnAtLocation(world, ev.proj_fx, originLoc, { Pitch = 0, Yaw = casterRec.yaw or 0, Roll = 0 }, 1.0, true)
+    if projPath ~= "" then
+      spellAssets.spawnAtLocation(world, projPath, originLoc, { Pitch = 0, Yaw = casterRec.yaw or 0, Roll = 0 }, 1.0, true)
     end
     spawnImpactFlash(world, originLoc, 5500, 360, 0.65, 0.88, 1.0, 10)
     return true, prof
   elseif kind == "protego" then
-    casterRec.protegoTicks = 24
-    if (ev.proj_fx or "") ~= "" and valid(casterRec.head) then
-      spellAssets.spawnAttached(ev.proj_fx, casterRec.head.SkeletalMeshComponent, casterRec.wandSocket or "WandSocket", true)
+    casterRec.protegoTicks = 30
+    local shieldFx = (projPath ~= "") and projPath or "/Game/VFX/Particles/Magic/Protego/VFX_NS_Protego_Avatar_Activate_V3.VFX_NS_Protego_Avatar_Activate_V3"
+    local chestLoc = { X = casterRec.pos.X, Y = casterRec.pos.Y, Z = casterRec.pos.Z + 95.0 }
+    if valid(casterRec.head) then
+      -- Attach Protego dome at chest height (Z+95) so it surrounds the whole wizard cleanly!
+      local spawned = spellAssets.spawnAttached(shieldFx, casterRec.head.SkeletalMeshComponent, "None", true, { X = 0, Y = 0, Z = 95 })
+      if not valid(spawned) then
+        spellAssets.spawnAtLocation(world, shieldFx, chestLoc, { Pitch = 0, Yaw = casterRec.yaw or 0, Roll = 0 }, 1.0, true)
+      end
     end
-    spawnImpactFlash(world, originLoc, 7000, 320, 0.18, 0.65, 1.0, 14)
+    spawnImpactFlash(world, chestLoc, 9000, 380, 0.18, 0.65, 1.0, 22)
     return true, prof
   elseif prof.aoe then
     casterRec.flashTicks = 8
     local fwdRad = math.rad((casterRec.yaw or 0) + 90.0)
     local aoeLoc = { X = ox + math.cos(fwdRad) * 140.0, Y = oy + math.sin(fwdRad) * 140.0, Z = oz }
     local aoeRot = { Pitch = 0, Yaw = (casterRec.yaw or 0) + 90.0, Roll = 0 }
-    local fxPath = (ev.proj_fx and ev.proj_fx ~= "") and ev.proj_fx or (ev.impact_fx or "")
+    local fxPath = (projPath ~= "") and projPath or impactPath
     if fxPath ~= "" then
       spellAssets.spawnAtLocation(world, fxPath, aoeLoc, aoeRot, 1.0, true)
     end
@@ -228,7 +244,6 @@ function M.handleReplicatedCast(world, casterRec, ev)
 
   -- Spawn original Hogwarts Legacy Niagara/Cascade projectile system (one instance, moved smoothly!)
   local vfxComp = nil
-  local projPath = ev.proj_fx or ""
   if projPath ~= "" then
     vfxComp = spellAssets.spawnAtLocation(world, projPath, originLoc, rot, 1.0, false)
   end
@@ -244,7 +259,7 @@ function M.handleReplicatedCast(world, casterRec, ev)
     vx = dirX * prof.speed, vy = dirY * prof.speed, vz = dirZ * prof.speed,
     rot = rot,
     ticks = totalTicks,
-    impactFx = ev.impact_fx or "",
+    impactFx = impactPath,
     r = prof.r, g = prof.g, b = prof.b,
     burst = prof.burst, radius = prof.radius,
   }

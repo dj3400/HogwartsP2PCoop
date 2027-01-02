@@ -285,9 +285,9 @@ local function driveGuestPawn(world, guestPawn, guestPc, pdata, castsMap)
 
   -- 1. Smoothly move the real Biped_Player pawn (teleport on big jumps > 1500 cm)
   --    Note: coop_sync exports Mesh Z (feet), while Biped_Player actor origin is capsule center (+88 cm)
-  local targetX = pdata.x or 0
-  local targetY = pdata.y or 0
-  local targetZ = (pdata.z or 0) + 88.0
+  local targetX = (pdata.x or 0) + (tonumber(pdata.vx) or 0) * 0.016
+  local targetY = (pdata.y or 0) + (tonumber(pdata.vy) or 0) * 0.016
+  local targetZ = (pdata.z or 0) + 88.0 + (tonumber(pdata.vz) or 0) * 0.012
   local targetYaw = ((pdata.yaw or 0) + 90.0) % 360.0
 
   local curLoc = nil
@@ -296,15 +296,16 @@ local function driveGuestPawn(world, guestPawn, guestPc, pdata, castsMap)
   local dx, dy, dz = targetX - cur.X, targetY - cur.Y, targetZ - cur.Z
   local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
   local isBigJump = dist > 1500.0
-  local alpha = isBigJump and 1.0 or 0.42
+  local alphaXY = isBigJump and 1.0 or 0.52
+  local alphaZ  = isBigJump and 1.0 or 0.45
 
   local nextPos = {
-    X = cur.X + dx * alpha,
-    Y = cur.Y + dy * alpha,
-    Z = cur.Z + dz * alpha,
+    X = cur.X + dx * alphaXY,
+    Y = cur.Y + dy * alphaXY,
+    Z = cur.Z + dz * alphaZ,
   }
   activePeerPos = nextPos
-  activePeerYaw = isBigJump and targetYaw or lerpAngle(activePeerYaw or targetYaw, targetYaw, 0.45)
+  activePeerYaw = isBigJump and targetYaw or lerpAngle(activePeerYaw or targetYaw, targetYaw, 0.48)
 
   local nextRot = { Pitch = 0.0, Yaw = activePeerYaw, Roll = 0.0 }
   pcall(function()

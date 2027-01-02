@@ -11,7 +11,7 @@ local M = {}
 local function valid(o) return o ~= nil and o:IsValid() end
 local SMA_PATH = "/Script/Engine.SkeletalMeshActor"
 local PL_PATH  = "/Script/Engine.PointLight"
-local TICK_DT  = 0.0333 -- ~30 Hz (safe, smooth, zero UE4SS queue overflow)
+local TICK_DT  = 0.0333 -- ~30 Hz (safe, crash-free UE4SS cadence)
 local MISS_LIMIT = 90   -- 90 ticks (~3 seconds) before despawning a missing peer
 
 local assetCache = {}
@@ -50,17 +50,34 @@ local fallbackClips = nil
 local function findFallbackClips()
   if fallbackClips then return fallbackClips end
   fallbackClips = {}
-  local best = { idle = -1, walk = -1, run = -1 }
+  local best = { idle = -1, walk = -1, jog = -1, run = -1, jump = -1, dodge = -1, crouch_idle = -1, crouch_walk = -1, fly = -1 }
   for _, a in ipairs(FindAllOf("AnimSequence") or {}) do
     pcall(function()
       local l = a:GetFName():ToString():lower()
-      if not (l:find("stu", 1, true) or l:find("biped", 1, true) or l:find("loco", 1, true)) then return end
+      if not (l:find("stu", 1, true) or l:find("biped", 1, true) or l:find("loco", 1, true) or l:find("hu_", 1, true) or l:find("broom", 1, true)) then return end
       for _, bad in ipairs({ "cine", "intro", "study", "conv", "_to_", "turn", "start", "stop", "book", "carry", "yawn", "lean", "add" }) do
         if l:find(bad, 1, true) then return end
       end
-      local kind = l:find("idle", 1, true) and "idle"
-        or (l:find("fwd", 1, true) and (l:find("walk", 1, true) and "walk" or l:find("run", 1, true) and "run"))
-        or nil
+      local kind = nil
+      if l:find("broom", 1, true) and (l:find("fly", 1, true) or l:find("idle", 1, true) or l:find("hover", 1, true)) then
+        kind = "fly"
+      elseif l:find("dodge", 1, true) or l:find("roll", 1, true) then
+        kind = "dodge"
+      elseif l:find("jump", 1, true) and not l:find("land", 1, true) then
+        kind = "jump"
+      elseif (l:find("crouch", 1, true) or l:find("stealth", 1, true)) and l:find("idle", 1, true) then
+        kind = "crouch_idle"
+      elseif (l:find("crouch", 1, true) or l:find("stealth", 1, true)) and (l:find("walk", 1, true) or l:find("fwd", 1, true)) then
+        kind = "crouch_walk"
+      elseif l:find("idle", 1, true) then
+        kind = "idle"
+      elseif l:find("fwd", 1, true) and l:find("jog", 1, true) then
+        kind = "jog"
+      elseif l:find("fwd", 1, true) and l:find("walk", 1, true) then
+        kind = "walk"
+      elseif l:find("fwd", 1, true) and (l:find("run", 1, true) or l:find("sprint", 1, true)) then
+        kind = "run"
+      end
       if not kind then return end
       local sc = 1 + (l:find("stand", 1, true) and 3 or 0) + (l:find("stum", 1, true) and 2 or 0) + (l:find("loop", 1, true) and 1 or 0)
       if sc > best[kind] then best[kind], fallbackClips[kind] = sc, a end
@@ -246,7 +263,15 @@ local function clipFor(rec, kind)
   local fb = nil
   if kind ~= "fall" then
     local c = findFallbackClips()
-    fb = c[kind] or (kind == "run" and c.walk) or c.idle
+    fb = c[kind]
+      or (kind == "jog" and (c.run or c.walk))
+      or (kind == "run" and (c.jog or c.walk))
+      or (kind == "jump" and c.fall)
+      or (kind == "dodge" and c.run)
+      or (kind == "crouch_walk" and c.walk)
+      or (kind == "crouch_idle" and c.idle)
+      or (kind == "fly" and c.idle)
+      or c.idle
     rec.studentRun = (kind == "run" and not c.run)
   end
   rec.clipTried[kind] = { at = now, clip = fb }
@@ -254,7 +279,7 @@ local function clipFor(rec, kind)
 end
 
 local function playAnim(rec, kind, rate)
-  local clip = clipFor(rec, kind) or (kind == "fall" and clipFor(rec, "idle"))
+  local clip = clipFor(rec, kind) or (kind == "fall" and clipFor(rec, "idle")) or clipFor(rec, "idle")
   if not clip then return end
   local m = nil
   pcall(function() m = rec.head.SkeletalMeshComponent end)
@@ -270,11 +295,10 @@ local function playAnim(rec, kind, rate)
     rec.playing, rec.playingAt, rec.rate = kind, at, nil
   end
   local r = rate or 1.0
-  if kind == "run" and rec.studentRun then r = 1.8 end
-  local qr = math.floor(r * 12.5 + 0.5) / 12.5
-  if rec.rate ~= qr then
-    pcall(function() m:SetPlayRate(qr) end)
-    rec.rate = qr
+  if kind == "run" and rec.studentRun then r = 1.65 end
+  if rec.rate == nil or math.abs(rec.rate - r) > 0.04 then
+    pcall(function() m:SetPlayRate(r) end)
+    rec.rate = r
   end
 end
 
@@ -449,14 +473,21 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
         rec.hp = pdata.hp or 100
         rec.maxHp = math.max(rec.maxHp or 100, rec.hp)
 
+        -- Velocity-predicted smooth interpolation for silky movement over both Solo Ghost & Tailscale P2P
+        local predX = pdata.x + (tonumber(pdata.vx) or 0) * 0.016
+        local predY = pdata.y + (tonumber(pdata.vy) or 0) * 0.016
+        local predZ = pdata.z + (tonumber(pdata.vz) or 0) * 0.012
         local cur = rec.pos or { X = pdata.x, Y = pdata.y, Z = pdata.z }
-        local dx, dy, dz = pdata.x - cur.X, pdata.y - cur.Y, pdata.z - cur.Z
+        local dx, dy, dz = predX - cur.X, predY - cur.Y, predZ - cur.Z
         local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
         local isBigJump = dist > 1500
-        local alpha = isBigJump and 1.0 or 0.38
-        rec.pos = { X = cur.X + dx * alpha, Y = cur.Y + dy * alpha, Z = cur.Z + dz * alpha }
-        rec.yaw = isBigJump and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.42)
+        local alphaXY = isBigJump and 1.0 or 0.52
+        local alphaZ  = isBigJump and 1.0 or 0.45
+        rec.pos = { X = cur.X + dx * alphaXY, Y = cur.Y + dy * alphaXY, Z = cur.Z + dz * alphaZ }
+        rec.yaw = isBigJump and pdata.yaw or lerpAngle(rec.yaw or pdata.yaw, pdata.yaw, 0.48)
         setActorTransform(rec.head, rec.pos, { Pitch = pdata.pitch or 0, Yaw = rec.yaw, Roll = pdata.roll or 0 }, isBigJump)
+        -- Keep skeletal animation ticking at full frame rate (never throttled!)
+        pcall(function() rec.head.SkeletalMeshComponent.VisibilityBasedAnimTickOption = 0 end)
 
         -- Keep wand visible in hand (and update manual hand offset if no socket matched)
         if valid(rec.wand) then
@@ -509,45 +540,76 @@ function M.syncTick(world, peerList, castsMap, fallbackLookText, now, camPos)
           rec.activeMontage = ""
         end
 
-        -- Smooth velocity + hysteresis prevents choppy animation restarts!
+        -- Smooth velocity + hysteresis prevents choppy animation restarts and matches walk / jog / sprint / crouch / jump / fall / fly!
         local rawSp = pdata.speed or 0
-        rec.smoothSpeed = (rec.smoothSpeed or rawSp) * 0.65 + rawSp * 0.35
+        rec.smoothSpeed = (rec.smoothSpeed or rawSp) * 0.55 + rawSp * 0.45
         local sp = rec.smoothSpeed
         local vz = pdata.vz or 0
         if (rec.castTicks or 0) > 0 then
           rec.castTicks = rec.castTicks - 1
-          if rec.castTicks == 0 or (sp > 300 and rec.castTicks < 8) then
+          if rec.castTicks == 0 or (sp > 340 and rec.castTicks < 6) then
             rec.castTicks = 0
             rec.playing = nil
+            rec.locoState = nil
           end
         end
         if (rec.castTicks or 0) == 0 then
           local curAnim = rec.locoState or "idle"
           local nextAnim = curAnim
-          if math.abs(vz) > 260 or pdata.flying == 1 then
+          local isCrouch = (tonumber(pdata.crouching) or 0) == 1
+          if pdata.flying == 1 or pdata.mode == 5 then
+            nextAnim = "fly"
+          elseif vz > 190 then
+            nextAnim = "jump"
+          elseif vz < -220 or pdata.mode == 3 then
             nextAnim = "fall"
+          elseif isCrouch then
+            nextAnim = (sp > 22) and "crouch_walk" or "crouch_idle"
+          elseif sp > 700 then
+            nextAnim = "dodge"
           elseif curAnim == "idle" then
-            if sp > 45 then nextAnim = (sp > 350) and "run" or "walk" end
+            if sp > 35 then
+              nextAnim = (sp > 470) and "run" or ((sp > 240) and "jog" or "walk")
+            end
           elseif curAnim == "walk" then
-            if sp < 18 then nextAnim = "idle"
-            elseif sp > 350 then nextAnim = "run" end
+            if sp < 15 then nextAnim = "idle"
+            elseif sp > 470 then nextAnim = "run"
+            elseif sp > 245 then nextAnim = "jog" end
+          elseif curAnim == "jog" then
+            if sp < 15 then nextAnim = "idle"
+            elseif sp < 185 then nextAnim = "walk"
+            elseif sp > 470 then nextAnim = "run" end
           elseif curAnim == "run" then
-            if sp < 18 then nextAnim = "idle"
-            elseif sp < 260 then nextAnim = "walk" end
+            if sp < 15 then nextAnim = "idle"
+            elseif sp < 185 then nextAnim = "walk"
+            elseif sp < 400 then nextAnim = "jog" end
           else
-            if sp < 25 then nextAnim = "idle"
-            elseif sp < 320 then nextAnim = "walk"
+            if sp < 20 then nextAnim = "idle"
+            elseif sp < 230 then nextAnim = "walk"
+            elseif sp < 450 then nextAnim = "jog"
             else nextAnim = "run" end
           end
           rec.locoState = nextAnim
-          if nextAnim == "fall" then
-            playAnim(rec, "fall")
+          if nextAnim == "fly" then
+            playAnim(rec, "fly", 1.0)
+          elseif nextAnim == "jump" then
+            playAnim(rec, "jump", 1.0)
+          elseif nextAnim == "fall" then
+            playAnim(rec, "fall", 1.0)
+          elseif nextAnim == "dodge" then
+            playAnim(rec, "dodge", 1.15)
+          elseif nextAnim == "crouch_idle" then
+            playAnim(rec, "crouch_idle", 1.0)
+          elseif nextAnim == "crouch_walk" then
+            playAnim(rec, "crouch_walk", math.max(0.7, math.min(1.4, sp / 140)))
           elseif nextAnim == "idle" then
-            playAnim(rec, "idle")
+            playAnim(rec, "idle", 1.0)
           elseif nextAnim == "walk" then
-            playAnim(rec, "walk", math.max(0.7, math.min(1.45, sp / 170)))
+            playAnim(rec, "walk", math.max(0.75, math.min(1.35, sp / 165)))
+          elseif nextAnim == "jog" then
+            playAnim(rec, "jog", math.max(0.80, math.min(1.30, sp / 340)))
           else
-            playAnim(rec, "run", math.max(0.65, math.min(1.3, sp / 670)))
+            playAnim(rec, "run", math.max(0.75, math.min(1.30, sp / 600)))
           end
         end
       end

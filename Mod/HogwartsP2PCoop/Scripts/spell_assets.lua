@@ -10,7 +10,34 @@ local M = {}
 local function valid(o) return o ~= nil and o:IsValid() end
 
 local assetCache = {}
-local spellVfxCache = {} -- spellName -> { muzzle = path, proj = path, impact = path }
+-- Pre-seeded with real, live-verified Hogwarts Legacy Niagara paths (avoids runtime FindAllOf stalls!)
+local spellVfxCache = {
+  Stupefy = {
+    muzzle = "/Game/VFX/Particles/Magic/Stupify/Niagera/VFX_NS_Stupify_WandTip.VFX_NS_Stupify_WandTip",
+    proj   = "/Game/VFX/Particles/Magic/Stupify/Niagera/VFX_NS_Stupify_Projectile.VFX_NS_Stupify_Projectile",
+    impact = "/Game/VFX/Particles/Magic/Stupify/Niagera/VFX_NS_Stupify_Impact_Regular.VFX_NS_Stupify_Impact_Regular",
+  },
+  StupefyHeavy = {
+    muzzle = "/Game/VFX/Particles/Magic/Stupify/Niagera/VFX_NE_Stupify_popUp_WandTip.VFX_NE_Stupify_popUp_WandTip",
+    proj   = "/Game/VFX/Particles/Magic/Stupify/Niagera/VFX_NS_Stupify_Projectile.VFX_NS_Stupify_Projectile",
+    impact = "/Game/VFX/Particles/Magic/Stupify/Niagera/VFX_NS_Stupify_Impact_Regular.VFX_NS_Stupify_Impact_Regular",
+  },
+  Protego = {
+    muzzle = "",
+    proj   = "/Game/VFX/Particles/Magic/Protego/VFX_NS_Protego_Avatar_Activate_V3.VFX_NS_Protego_Avatar_Activate_V3",
+    impact = "/Game/VFX/Particles/Magic/Protego/VFX_NS_Protego_Avatar_Impact_V3.VFX_NS_Protego_Avatar_Impact_V3",
+  },
+  Lumos = {
+    muzzle = "/Game/VFX/Particles/Magic/Lumos/VFX_NS_Lumos_LensFlare_Muzzle.VFX_NS_Lumos_LensFlare_Muzzle",
+    proj   = "",
+    impact = "",
+  },
+  Descendo = {
+    muzzle = "",
+    proj   = "/Game/VFX/Particles/Magic/Descendo/VFX_NS_Descendo_Proj.VFX_NS_Descendo_Proj",
+    impact = "",
+  },
+}
 local loggedSpells = {}
 
 local niagaraSysClass = nil
@@ -116,6 +143,159 @@ local function scanObjectForVfx(obj, out, depth)
   end)
 end
 
+local VFX_EXCLUDE = {
+  "/enemies/", "dark_wizard", "goblin", "troll", "spider", "torch", "candle",
+  "campfire", "fireplace", "brazier", "fumble", "block", "ambient", "weather",
+  "rain", "snow", "fog", "dust", "leaf", "leaves", "water", "splash", "footstep",
+  "smoke_env", "lantern", "ui_", "hud_", "cinematic",
+}
+
+local function isPlayerSpellVfxPath(pl)
+  if not pl or pl == "" then return false end
+  for _, bad in ipairs(VFX_EXCLUDE) do
+    if pl:find(bad, 1, true) then return false end
+  end
+  return pl:find("/magic/", 1, true) ~= nil
+    or pl:find("/spells/", 1, true) ~= nil
+    or pl:find("/wand", 1, true) ~= nil
+    or pl:find("stupefy", 1, true) ~= nil
+    or pl:find("protego", 1, true) ~= nil
+    or pl:find("levioso", 1, true) ~= nil
+    or pl:find("incendio", 1, true) ~= nil
+    or pl:find("confringo", 1, true) ~= nil
+    or pl:find("accio", 1, true) ~= nil
+    or pl:find("glacius", 1, true) ~= nil
+    or pl:find("diffindo", 1, true) ~= nil
+    or pl:find("expelliarmus", 1, true) ~= nil
+    or pl:find("avada", 1, true) ~= nil
+    or pl:find("crucio", 1, true) ~= nil
+    or pl:find("imperio", 1, true) ~= nil
+    or pl:find("revelio", 1, true) ~= nil
+    or pl:find("lumos", 1, true) ~= nil
+end
+
+-- Scan loaded NiagaraSystem / ParticleSystem assets in memory matching a spell keyword
+local loadedVfxIndex = nil
+local function getLoadedVfxIndex()
+  if loadedVfxIndex then return loadedVfxIndex end
+  loadedVfxIndex = {}
+  for _, clsName in ipairs({ "NiagaraSystem", "ParticleSystem" }) do
+    local list = nil
+    pcall(function() list = FindAllOf(clsName) end)
+    for _, obj in ipairs(list or {}) do
+      if valid(obj) then
+        local p = app.pathOf(obj)
+        if p and p ~= "" and not app.isTransient(p) and not p:find(":", 1, true) then
+          local pl = p:lower()
+          if isPlayerSpellVfxPath(pl) then
+            local prio = (pl:find("/magic/", 1, true) or pl:find("/spells/", 1, true)) and 2 or 1
+            loadedVfxIndex[#loadedVfxIndex + 1] = { path = p, low = pl, prio = prio }
+          end
+        end
+      end
+    end
+  end
+  table.sort(loadedVfxIndex, function(a, b) return a.prio > b.prio end)
+  ipc.log("SpellAssets indexed " .. tostring(#loadedVfxIndex) .. " player-magic Niagara/Cascade VFX in RAM")
+  return loadedVfxIndex
+end
+
+local function matchLoadedVfxForSpell(spellName, out)
+  local key = tostring(spellName or ""):lower()
+  if key == "" then return end
+  local tokens = {}
+  for _, tok in ipairs({
+    "avada", "crucio", "imperio", "incendio", "confringo", "bombarda",
+    "diffindo", "expelliarmus", "glacius", "arresto", "levioso", "transform",
+    "accio", "flipendo", "depulso", "descendo", "protego", "revelio", "lumos",
+    "stupefy", "oppugno", "reparo",
+  }) do
+    if key:find(tok, 1, true) then
+      tokens[#tokens + 1] = tok
+    end
+  end
+  if #tokens == 0 then
+    tokens[1] = "stupefy"
+    tokens[2] = "basiccast"
+  end
+
+  local idx = getLoadedVfxIndex()
+  for _, tok in ipairs(tokens) do
+    for _, entry in ipairs(idx) do
+      if entry.low:find(tok, 1, true) then
+        local slot = classifySlot("", entry.path)
+        if slot and (not out[slot] or out[slot] == "") then
+          out[slot] = entry.path
+        elseif not out.proj or out.proj == "" then
+          out.proj = entry.path
+        end
+      end
+    end
+    if out.proj ~= "" and out.impact ~= "" then break end
+  end
+end
+
+-- Live-capture the EXACT UNiagaraSystem spawned near the player's wand (runs AT MOST ONCE per unknown spell!)
+function M.hasCachedVfx(spellName)
+  local entry = spellVfxCache[tostring(spellName or "")]
+  return entry ~= nil and ((entry.proj and entry.proj ~= "") or (entry.muzzle and entry.muzzle ~= ""))
+end
+
+function M.captureLiveVfxNear(spellName, ox, oy, oz)
+  local key = tostring(spellName or "")
+  if key == "" or not (ox and oy and oz) then return false end
+  if M.hasCachedVfx(key) then return false end
+  local keyLow = key:lower()
+  local isProtegoSpell = keyLow:find("protego", 1, true) ~= nil
+  local captured = false
+  local out = spellVfxCache[key] or { muzzle = "", proj = "", impact = "" }
+
+  pcall(function()
+    for _, comp in ipairs(FindAllOf("NiagaraComponent") or {}) do
+      if valid(comp) then
+        local active = false
+        pcall(function() active = comp.IsActive and comp:IsActive() == true end)
+        if active then
+          local loc = nil
+          pcall(function() loc = comp:K2_GetComponentLocation() end)
+          if loc then
+            local dx, dy, dz = loc.X - ox, loc.Y - oy, loc.Z - oz
+            local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if d <= 420.0 then
+              local sys = nil
+              pcall(function() sys = comp.Asset end)
+              if valid(sys) then
+                local p = app.pathOf(sys)
+                if p and p ~= "" and not app.isTransient(p) and not p:find(":", 1, true) then
+                  local pl = p:lower()
+                  if isPlayerSpellVfxPath(pl) and (isProtegoSpell or not pl:find("protego", 1, true)) then
+                    local slot = classifySlot("", p) or (d < 90.0 and "muzzle" or "proj")
+                    if out[slot] == "" then
+                      out[slot] = p
+                      captured = true
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+
+  if captured then
+    spellVfxCache[key] = out
+    ipc.log(string.format(
+      "SpellAssets LIVE CAPTURED [%s]: muzzle=%s | proj=%s | impact=%s",
+      key, out.muzzle ~= "" and out.muzzle or "none",
+      out.proj ~= "" and out.proj or "none",
+      out.impact ~= "" and out.impact or "none"
+    ))
+  end
+  return captured
+end
+
 -- Resolve & cache the original game Niagara/Cascade asset paths from a live USpellTool
 function M.resolveFromSpellTool(spellName, spellToolObj)
   local key = tostring(spellName or "")
@@ -125,6 +305,9 @@ function M.resolveFromSpellTool(spellName, spellToolObj)
   local out = { muzzle = "", proj = "", impact = "" }
   if valid(spellToolObj) then
     scanObjectForVfx(spellToolObj, out, 0)
+  end
+  if out.muzzle == "" or out.proj == "" or out.impact == "" then
+    matchLoadedVfxForSpell(key, out)
   end
   if key ~= "" and (out.muzzle ~= "" or out.proj ~= "" or out.impact ~= "") then
     spellVfxCache[key] = out
@@ -217,7 +400,7 @@ function M.spawnAtLocation(world, assetPath, loc, rot, scale, autoDestroy)
 end
 
 -- Spawn an original Niagara or Cascade system attached to a character socket (e.g. WandSocket).
-function M.spawnAttached(assetPath, attachComp, socketName, autoDestroy)
+function M.spawnAttached(assetPath, attachComp, socketName, autoDestroy, relLoc)
   if not (valid(attachComp) and assetPath and assetPath ~= "") then return nil end
   ensureEngineRefs()
   local sys = M.loadAsset(assetPath)
@@ -227,21 +410,21 @@ function M.spawnAttached(assetPath, attachComp, socketName, autoDestroy)
   if not okVfx then return nil end
 
   local sock = FName((socketName and socketName ~= "") and socketName or "None")
-  local zeroLoc = { X = 0, Y = 0, Z = 0 }
+  local offLoc = relLoc or { X = 0, Y = 0, Z = 0 }
   local zeroRot = { Pitch = 0, Yaw = 0, Roll = 0 }
   local oneScale = { X = 1, Y = 1, Z = 1 }
   local comp = nil
   if kind == "niagara" and valid(niagaraLib) and niagaraLib.SpawnSystemAttached then
     pcall(function()
       comp = niagaraLib:SpawnSystemAttached(
-        sys, attachComp, sock, zeroLoc, zeroRot, 0,
+        sys, attachComp, sock, offLoc, zeroRot, 0,
         autoDestroy ~= false, true, 0, true
       )
     end)
   elseif kind == "cascade" and valid(gameplayStatics) and gameplayStatics.SpawnEmitterAttached then
     pcall(function()
       comp = gameplayStatics:SpawnEmitterAttached(
-        sys, attachComp, sock, zeroLoc, zeroRot, oneScale, 0,
+        sys, attachComp, sock, offLoc, zeroRot, oneScale, 0,
         autoDestroy ~= false, 0, true
       )
     end)
@@ -249,10 +432,11 @@ function M.spawnAttached(assetPath, attachComp, socketName, autoDestroy)
   return valid(comp) and comp or nil
 end
 
+-- Safe cleanup: deactivate only (never manually K2_DestroyComponent on pooled Niagara components!)
 function M.destroyComponent(comp)
   if not valid(comp) then return end
+  pcall(function() if comp.SetAutoDestroy then comp:SetAutoDestroy(true) end end)
   pcall(function() if comp.Deactivate then comp:Deactivate() end end)
-  pcall(function() if comp.K2_DestroyComponent then comp:K2_DestroyComponent(comp) end end)
 end
 
 return M

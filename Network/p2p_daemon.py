@@ -35,7 +35,7 @@ DEFAULT_PORT = 27777
 DISCOVERY_PORT = 27778
 CHUNK_SIZE = 900
 PEER_TIMEOUT_SEC = 10.0
-STATE_HZ = 30.0
+STATE_HZ = 60.0
 PROTOCOL_VERSION = 3
 
 
@@ -238,6 +238,7 @@ class GhostPeer:
         self.dmg_seq: int = 0
         self.next_auto_cast: float = time.monotonic() + 5.0
         self.next_combat_cast: float = time.monotonic() + 2.0
+        self.last_host_cast_at: float = 0.0
         self.last_hello: float = 0.0
         self.last_look_push: float = 0.0
         self.pending_teleport: Optional[Tuple[float, float, float, float]] = None
@@ -297,6 +298,9 @@ class GhostPeer:
         target: Optional[Tuple[float, float, float]] = None,
         deal_dmg: float = 0.0,
         anim_montage: str = "",
+        mfx: str = "",
+        pfx: str = "",
+        ifx: str = "",
     ) -> None:
         if self.peer_id is None:
             return
@@ -308,6 +312,9 @@ class GhostPeer:
             "kind": kind,
             "spell": spell,
             "am": anim_montage,
+            "mfx": mfx,
+            "pfx": pfx,
+            "ifx": ifx,
         }
         if target is not None:
             pkt["tx"], pkt["ty"], pkt["tz"] = round(target[0], 1), round(target[1], 1), round(target[2], 1)
@@ -371,18 +378,30 @@ class GhostPeer:
                 seq = int(msg.get("seq", 0))
                 if seq != self.last_host_cast_seq:
                     self.last_host_cast_seq = seq
+                    self.last_host_cast_at = time.monotonic()
                     if self.mode in ("follow", "mirror"):
                         kind = str(msg.get("kind", "light"))
                         spell = str(msg.get("spell", "GhostCast"))
                         am = str(msg.get("am", ""))
+                        mfx = str(msg.get("mfx", ""))
+                        pfx = str(msg.get("pfx", ""))
+                        ifx = str(msg.get("ifx", ""))
                         if kind in ("utility", "lumos", "protego"):
-                            self._emit_cast(kind, spell, target=None, deal_dmg=0.0, anim_montage=am)
+                            self._emit_cast(kind, spell, target=None, deal_dmg=0.0, anim_montage=am, mfx=mfx, pfx=pfx, ifx=ifx)
                         else:
-                            target = self._enemy_target()
+                            # Mirror the host's exact aim target (or enemy target if host locked onto one)!
+                            htx = float(msg.get("tx", 0.0))
+                            hty = float(msg.get("ty", 0.0))
+                            htz = float(msg.get("tz", 0.0))
+                            enemy = self._enemy_target()
+                            if abs(htx) + abs(hty) > 10.0:
+                                target = (htx, hty, htz)
+                            else:
+                                target = enemy
                             if target is not None:
                                 self.yaw = (math.degrees(math.atan2(target[1] - self.y, target[0] - self.x)) - 90.0) % 360.0
-                            dmg = 18.0 if (target is not None and kind == "light") else (35.0 if (target is not None and kind == "heavy") else 0.0)
-                            self._emit_cast(kind, spell, target=target, deal_dmg=dmg, anim_montage=am)
+                            dmg = 18.0 if (enemy is not None and kind == "light") else (35.0 if (enemy is not None and kind == "heavy") else 0.0)
+                            self._emit_cast(kind, spell, target=target, deal_dmg=dmg, anim_montage=am, mfx=mfx, pfx=pfx, ifx=ifx)
             elif mtype == "ping":
                 self._send({"t": "pong", "pid": self.peer_id, "ts": msg.get("ts", 0)})
 
@@ -426,22 +445,27 @@ class GhostPeer:
             dist = math.hypot(dx, dy)
             if dist > 2000.0:
                 self.x, self.y, self.z = tx, ty, tz
-            elif dist > 50.0:
-                max_spd = 640.0 if dist > 360.0 else 210.0
+            elif dist > 20.0:
+                # Smooth continuous speed curve (no choppy 210->640 speed cliff!)
+                max_spd = min(720.0, max(160.0, dist * 2.2))
                 step = min(dist, max_spd * dt)
                 self.x += (dx / dist) * step
                 self.y += (dy / dist) * step
-                self.z += dz * min(1.0, dt * 6.0)
-                self.yaw = (math.degrees(math.atan2(dy, dx)) - 90.0) % 360.0
+                self.z += dz * min(1.0, dt * 10.0)
+                desired_yaw = (math.degrees(math.atan2(dy, dx)) - 90.0) % 360.0
+                diff = ((desired_yaw - self.yaw + 180.0) % 360.0) - 180.0
+                self.yaw = (self.yaw + diff * min(1.0, dt * 12.0)) % 360.0
             else:
                 # Face nearest hostile enemy if in combat, else face Player 1
                 look_x, look_y = (enemy[0], enemy[1]) if enemy is not None else (hx, hy)
                 if math.hypot(look_x - self.x, look_y - self.y) > 10.0:
-                    self.yaw = (math.degrees(math.atan2(look_y - self.y, look_x - self.x)) - 90.0) % 360.0
-                self.z += (tz - self.z) * min(1.0, dt * 6.0)
+                    desired_yaw = (math.degrees(math.atan2(look_y - self.y, look_x - self.x)) - 90.0) % 360.0
+                    diff = ((desired_yaw - self.yaw + 180.0) % 360.0) - 180.0
+                    self.yaw = (self.yaw + diff * min(1.0, dt * 10.0)) % 360.0
+                self.z += (tz - self.z) * min(1.0, dt * 10.0)
 
-            # Autonomous combat assist: fire a spell every ~2.5s at nearby enemies!
-            if enemy is not None and self.combat_assist and now >= self.next_combat_cast:
+            # Autonomous combat assist only when host hasn't cast in the last 4s (so solo spell mirroring stays 1:1!)
+            if enemy is not None and self.combat_assist and now >= self.next_combat_cast and (now - self.last_host_cast_at) >= 4.0:
                 self.next_combat_cast = now + 2.5
                 self.yaw = (math.degrees(math.atan2(enemy[1] - self.y, enemy[0] - self.x)) - 90.0) % 360.0
                 heavy = (self.cast_seq % 3 == 2)

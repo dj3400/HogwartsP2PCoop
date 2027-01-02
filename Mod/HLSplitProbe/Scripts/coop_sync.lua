@@ -269,7 +269,7 @@ function M.processIncomingDamage(pawn, dmgMap)
         local osi = getObjectStateInfo(target)
         local method = "none"
 
-        -- Only call AdjustHealth/SetHealth if we verified its exact input parameter count!
+        -- Only call AdjustHealth/SetHealth safely and verify real HP drop!
         if valid(osi) and osi.AdjustHealth then
           local argc = countInputParams(osi, "AdjustHealth")
           if argc == 1 then
@@ -280,12 +280,11 @@ function M.processIncomingDamage(pawn, dmgMap)
             pcall(function() osi:AdjustHealth(-math.abs(ev.amt), true, true); method = "OSI:AdjustHealth(3)" end)
           end
         elseif valid(osi) and osi.SetHealth and hpBefore ~= nil then
-          local argc = countInputParams(osi, "SetHealth")
           local nextHp = math.max(0.0, hpBefore - math.abs(ev.amt))
-          if argc == 1 then
+          local ok2 = pcall(function() osi:SetHealth(nextHp, true); method = "OSI:SetHealth(2)" end)
+          local hpCheck = readEnemyHealth(target)
+          if not (ok2 and hpCheck ~= nil and hpCheck < hpBefore) then
             pcall(function() osi:SetHealth(nextHp); method = "OSI:SetHealth(1)" end)
-          elseif argc == 2 then
-            pcall(function() osi:SetHealth(nextHp, true); method = "OSI:SetHealth(2)" end)
           end
         end
 
@@ -448,6 +447,7 @@ end
 local lastCastOrigin = nil
 local lastCastKey = ""
 local lastLocalMontage = ""
+local pendingVfxCapture = nil
 local function readActiveMontage(pawn)
   if not valid(pawn) then return "", 0.0, 1.0 end
   local mpath, mpos, mrate = "", 0.0, 1.0
@@ -495,6 +495,10 @@ local function emitCast(kind, what, spellToolObj)
   local ox, oy, oz = 0, 0, 0
   if lastCastOrigin then
     ox, oy, oz = lastCastOrigin.x, lastCastOrigin.y, lastCastOrigin.z
+    -- Only do a single-shot live capture for unknown spells that aren't already cached (zero FPS impact!)
+    if not spellAssets.hasCachedVfx(clean) then
+      pendingVfxCapture = { spell = clean, ox = ox, oy = oy, oz = oz, deadline = now + 0.12 }
+    end
   end
 
   local tx, ty, tz = 0, 0, 0
@@ -519,6 +523,12 @@ local function emitCast(kind, what, spellToolObj)
   )
   if M.castsSent <= 60 then
     ipc.log("cast sent #" .. castSeq .. ": " .. kind .. " (" .. clean .. ")")
+  end
+end
+
+function M.emitProtego()
+  if valid(lastWandObj) then
+    emitCast("protego", "Protego", nil)
   end
 end
 
@@ -705,6 +715,17 @@ function M.readLocalState(pawn, now, pc)
   s.anim_pos = mpos
   s.anim_rate = mrate
   lastLocalMontage = mpath
+
+  if pendingVfxCapture then
+    local clk = now or os.clock()
+    if clk <= pendingVfxCapture.deadline then
+      if spellAssets.captureLiveVfxNear(pendingVfxCapture.spell, pendingVfxCapture.ox, pendingVfxCapture.oy, pendingVfxCapture.oz) then
+        pendingVfxCapture = nil
+      end
+    else
+      pendingVfxCapture = nil
+    end
+  end
 
   s.lumos = checkLumosActive(lastWandObj)
 
